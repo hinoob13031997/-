@@ -259,7 +259,7 @@ h1 { font-size: clamp(20px, 2.4vw, 32px); letter-spacing: -.035em; }
 .node { border-radius: 12px; box-shadow: 0 2px 6px rgb(0 0 0 / .07); }
 .btn, .zoom { border-radius: 10px; }
 .barmin .databar .fileinfo { flex-basis: 260px; }
-#viewport { cursor: grab; }
+#viewport { cursor: grab; touch-action: none; user-select: none; overscroll-behavior: contain; }
 #viewport.is-panning, #viewport.is-panning .node { cursor: grabbing; user-select: none; }
 #loading { flex: 1 0 100%; display: flex; align-items: center; gap: 12px; color: #bc1022; font-weight: 600; }
 #loading[hidden] { display: none; }
@@ -3284,12 +3284,15 @@ $("#openBtn").addEventListener("click", e => {
   e.currentTarget.textContent = on ? "Показать всё" : "Открытые вопросы";
 });
 
-let manual = false;
+let manual = false, viewX = 0, viewY = 0;
 /* Поле — холст не меньше видимой области: блок можно перетащить в любое его место.
    recenter: схема ставится по центру по ширине и к верху (загрузка, «По ширине», смена масштаба).
    Без recenter схема остаётся на месте, а холст при необходимости растёт: влево и вверх —
    со сдвигом прокрутки, чтобы на экране ничего не прыгало. */
 const PADC = 12;
+function updateViewTransform() {
+  stage.style.transform = "translate(" + viewX + "px, " + viewY + "px) scale(" + scale + ")";
+}
 function apply(s, recenter) {
   const ns = Math.min(1.6, Math.max(0.4, s));
   if (ns !== scale) recenter = true;
@@ -3306,7 +3309,7 @@ function apply(s, recenter) {
   }
   const CW = Math.max(vw, BB.x2 + OX + PADC, (parseFloat(sizer.style.width) || 0) / k * (recenter ? 0 : 1) + dx);
   const CH = Math.max(vh, BB.y2 + OY + PADC, (parseFloat(sizer.style.height) || 0) / k * (recenter ? 0 : 1) + dy);
-  stage.style.transform = "scale(" + k + ")";
+  updateViewTransform();
   sizer.style.width = Math.ceil(CW * k) + "px"; sizer.style.height = Math.ceil(CH * k) + "px";
   stage.style.width = W + "px"; stage.style.height = H + "px";
   stage.style.left = OX * k + "px"; stage.style.top = OY * k + "px";
@@ -3314,31 +3317,41 @@ function apply(s, recenter) {
   if (dy) vp.scrollTop += dy * k;
 }
 const fitScale = () => Math.max(0.55, Math.min(1, (vp.clientWidth - 24) / EW));
-function fit() { manual = false; apply(fitScale(), true); vp.scrollLeft = 0; vp.scrollTop = 0; }
-$("#zIn").addEventListener("click", () => { manual = true; apply(scale + 0.1, true); });
-$("#zOut").addEventListener("click", () => { manual = true; apply(scale - 0.1, true); });
-$("#zFit").addEventListener("click", fit);
-vp.addEventListener("wheel", e => {
-  if (!e.ctrlKey || editing) return;
-  e.preventDefault();
-  const rect = vp.getBoundingClientRect();
-  const x = e.clientX - rect.left - vp.clientLeft, y = e.clientY - rect.top - vp.clientTop;
-  const stageRect = stage.getBoundingClientRect();
-  const sx = (e.clientX - stageRect.left) / scale, sy = (e.clientY - stageRect.top) / scale;
-  const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vp.clientHeight : 1);
-  const next = Math.min(1.6, Math.max(.4, scale * Math.exp(-delta * .002)));
-  if (next === scale) return;
+function fit() {
+  manual = false; viewX = 0; viewY = 0;
+  apply(fitScale(), true); vp.scrollLeft = 0; vp.scrollTop = 0;
+}
+function zoomAt(next, clientX, clientY) {
+  const before = stage.getBoundingClientRect();
+  const x = (clientX - before.left) / scale, y = (clientY - before.top) / scale;
   manual = true;
   apply(next, true);
-  const nextRect = stage.getBoundingClientRect();
-  vp.scrollLeft += nextRect.left - rect.left - vp.clientLeft + sx * scale - x;
-  vp.scrollTop += nextRect.top - rect.top - vp.clientTop + sy * scale - y;
+  const after = stage.getBoundingClientRect();
+  viewX += clientX - after.left - x * scale;
+  viewY += clientY - after.top - y * scale;
+  updateViewTransform();
+}
+function zoomCenter(delta) {
+  const rect = vp.getBoundingClientRect();
+  zoomAt(scale + delta, rect.left + vp.clientWidth / 2, rect.top + vp.clientHeight / 2);
+}
+$("#zIn").addEventListener("click", () => zoomCenter(0.1));
+$("#zOut").addEventListener("click", () => zoomCenter(-0.1));
+$("#zFit").addEventListener("click", fit);
+vp.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (drag?.on || pan?.moved) return;
+  const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vp.clientHeight : 1);
+  const next = Math.min(1.6, Math.max(.4, scale * Math.exp(-delta * .002)));
+  if (next !== scale) zoomAt(next, e.clientX, e.clientY);
 }, { passive: false });
 let pan = null, skipPanClick = false;
 vp.addEventListener("pointerdown", e => {
   skipPanClick = false;
-  if (editing || e.pointerType !== "mouse" || e.button !== 0 || pan || !(e.target === vp || sizer.contains(e.target))) return;
-  pan = { pointer: e.pointerId, x: e.clientX, y: e.clientY, left: vp.scrollLeft, top: vp.scrollTop, moved: false };
+  if (e.button !== 0 || !e.isPrimary || pan) return;
+  if (editing && e.target.closest(".node")) return;
+  // Translating the view also permits panning when the entire diagram already fits.
+  pan = { pointer: e.pointerId, x: e.clientX, y: e.clientY, viewX, viewY, moved: false };
 });
 window.addEventListener("pointermove", e => {
   if (!pan || e.pointerId !== pan.pointer) return;
@@ -3348,18 +3361,23 @@ window.addEventListener("pointermove", e => {
     pan.moved = true;
     vp.setPointerCapture(e.pointerId);
     vp.classList.add("is-panning");
+    manual = true;
   }
   e.preventDefault();
-  vp.scrollLeft = pan.left - dx;
-  vp.scrollTop = pan.top - dy;
+  viewX = pan.viewX + dx; viewY = pan.viewY + dy;
+  updateViewTransform();
 });
-for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-  window.addEventListener(type, e => {
-    if (!pan || e.pointerId !== pan.pointer) return;
-    skipPanClick = pan.moved && type === "pointerup";
-    pan = null; vp.classList.remove("is-panning");
-  });
+function endPan(e) {
+  if (!pan || (e && e.pointerId !== pan.pointer)) return;
+  const pointer = pan.pointer;
+  skipPanClick = pan.moved && e?.type === "pointerup";
+  pan = null; vp.classList.remove("is-panning");
+  if (vp.hasPointerCapture(pointer)) vp.releasePointerCapture(pointer);
 }
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  window.addEventListener(type, endPan);
+}
+window.addEventListener("blur", () => endPan());
 vp.addEventListener("click", e => {
   if (skipPanClick && e.detail) { e.stopImmediatePropagation(); e.preventDefault(); skipPanClick = false; }
 }, true);
