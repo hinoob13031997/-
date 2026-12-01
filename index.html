@@ -247,6 +247,10 @@ ul.crit li.q::before { background: var(--warn); border-radius: 50%; }
 .hint { font-size: 12px; color: var(--muted); margin: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 body { margin: 0; }
+#authDialog { width: min(460px, calc(100vw - 24px)); }
+#authBody { display: flex; flex-direction: column; gap: 12px; }
+#authBody h2, #authBody p { margin: 0; }
+#authBody input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
 /* Панель просмотра и диалоги реестров */
 body { margin: 0; }
 h1 { font-size: clamp(20px, 2.4vw, 32px); letter-spacing: -.035em; }
@@ -362,6 +366,9 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
     <div class="rulesinfo more" id="rulesInfo" hidden></div>
   </div>
 
+  <dialog id="authDialog" aria-labelledby="authTitle">
+    <div id="authBody"></div>
+  </dialog>
   <dialog id="registryDialog" aria-labelledby="registryTitle">
     <form method="dialog">
       <h2 id="registryTitle">Скачать общий реестр</h2>
@@ -634,7 +641,7 @@ const cfg = Object.fromEntries(N.map(n => [n.id, defCfg(n)]));
 cfg.__v = 2;
 cfg.__par = {};
 cfg.__del = [];
-let pendingTable = null;
+let pendingRulesFile = null, rulesBusy = false;
 let editing = false;
 
 const statusEl = $("#status");
@@ -718,7 +725,7 @@ function applySaved(obj) {
 /* ---------- shared storage in the GitHub repo (password-protected editing) ---------- */
 let TOKEN = null, AUTH = null, cfgSha = null, saving = false, pending = false;
 const dirty = new Set();
-let authUnknown = false;
+let authUnknown = false, remoteLoaded = false, remoteInit = null, remoteTimer = null, configSavePromise = null;
 const REPO = "hinoob13031997/-", BR = "main", API = "https://api.github.com/repos/" + REPO + "/contents/";
 const te = new TextEncoder(), td = new TextDecoder();
 const b64 = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
@@ -759,16 +766,28 @@ async function decToken(o, pw) {
   const key = await deriveKey(pw, unb64(o.salt), o.iter);
   return td.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(o.iv) }, key, unb64(o.ct)));
 }
-async function saveRemote() {
-  if (!TOKEN) return;
-  if (saving) { pending = true; return; }
+function saveRemote() {
+  if (configSavePromise) {
+    pending = true;
+    return configSavePromise.then(() => dirty.size ? saveRemote() : true);
+  }
+  configSavePromise = saveRemoteNow().finally(() => { configSavePromise = null; });
+  return configSavePromise;
+}
+async function saveRemoteNow() {
+  if (!TOKEN) return false;
   saving = true;
+  let saved = false;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const names = [...dirty].filter(id => byId[id]).map(id => byId[id].t).join(", ").slice(0, 120);
-        const sha = await ghPut("config.json", { v: 2, updated: new Date().toISOString(), cfg }, "Критерии воронки: " + (names || "обновление"), cfgSha);
-        cfgSha = sha; dirty.clear(); setStatus("Сохранено для всех", 3000); break;
+        const sent = JSON.parse(JSON.stringify(cfg)), sentIds = [...dirty];
+        const sha = await ghPut("config.json", { v: 2, updated: new Date().toISOString(), cfg: sent }, "Критерии воронки: " + (names || "обновление"), cfgSha);
+        cfgSha = sha;
+        sentIds.forEach(id => { if (JSON.stringify(cfg[id]) === JSON.stringify(sent[id])) dirty.delete(id); });
+        if (dirty.size) pending = true;
+        saved = true; setStatus("Сохранено для всех", 3000); break;
       } catch (e) {
         if (e.status === 409 || e.status === 422) {
           const mine = {}; dirty.forEach(id => mine[id] = cfg[id]);
@@ -783,9 +802,11 @@ async function saveRemote() {
         break;
       }
     }
+    if (!saved) setStatus("Не удалось сохранить правила для всех. Локальные изменения сохранены в открытой вкладке, повторите сохранение.", 9000);
+    return saved;
   } finally {
     saving = false;
-    if (pending) { pending = false; if (dirty.size) saveRemote(); }   /* без повторной записи того же самого */
+    if (pending) { pending = false; if (dirty.size) setTimeout(() => saveRemote(), 0); }
   }
 }
 function repaintAll() {
@@ -810,18 +831,27 @@ function field(label, type, id, hint) {
   w.appendChild(i); if (hint) w.appendChild(el("span", "hint", hint)); return w;
 }
 function showAuth(mode) {
+  const dialog = $("#authDialog"), authBody = $("#authBody");
+  if (!dialog.open) dialog.showModal();
+  if (REMOTE && !remoteLoaded) {
+    authBody.replaceChildren(el("h2", null, "Проверяю настройки входа…"));
+    authBody.firstChild.id = "authTitle";
+    authBody.appendChild(mini("Отмена", () => dialog.close()));
+    initRemote().then(() => { if (dialog.open) showAuth(mode); });
+    return;
+  }
   if (!mode && !TOKEN && !AUTH && authUnknown) {
-    panel.replaceChildren(); panel.appendChild(mini("← Назад", () => renderPanel()));
-    panel.appendChild(el("h2", null, "Нет связи с GitHub"));
-    panel.appendChild(el("p", "empty", "Не удалось загрузить общие критерии и настройки доступа. Ваши правки в репозитории целы, дело в загрузке. Нажмите «Повторить» или обновите страницу. Настройку токена заново делать не нужно."));
+    authBody.replaceChildren(); authBody.appendChild(mini("← Назад", () => dialog.close()));
+    authBody.appendChild(el("h2", null, "Нет связи с GitHub")).id = "authTitle";
+    authBody.appendChild(el("p", "empty", "Не удалось загрузить общие критерии и настройки доступа. Ваши правки в репозитории целы, дело в загрузке. Нажмите «Повторить» или обновите страницу. Настройку токена заново делать не нужно."));
     const rt = el("button", "btn primary", "Повторить"); rt.type = "button";
-    rt.addEventListener("click", async () => { rt.disabled = true; await initRemote(); if (authUnknown) showAuth(); else { renderPanel(); showAuth(); } });
-    panel.appendChild(rt); return;
+    rt.addEventListener("click", async () => { rt.disabled = true; await initRemote(); showAuth(); });
+    authBody.appendChild(rt); return;
   }
   mode = mode || (TOKEN ? "change" : (AUTH ? "login" : "setup"));
-  panel.replaceChildren();
-  panel.appendChild(mini("← Назад", () => renderPanel()));
-  panel.appendChild(el("h2", null, mode === "setup" ? "Настройка доступа" : mode === "change" ? "Смена пароля" : "Вход для правки"));
+  authBody.replaceChildren();
+  authBody.appendChild(mini("← Назад", () => dialog.close()));
+  authBody.appendChild(el("h2", null, mode === "setup" ? "Настройка доступа" : mode === "change" ? "Смена пароля" : "Вход для правки")).id = "authTitle";
   const msg = el("p", "empty"); msg.hidden = true; msg.setAttribute("role", "alert");
   const fail = t => { msg.textContent = t; msg.hidden = false; };
   if (mode === "setup") {
@@ -831,21 +861,22 @@ function showAuth(mode) {
     ["Откройте создание токена и войдите в GitHub.", "Repository access: Only select repositories, выберите hinoob13031997/-.", "Permissions → Repository permissions → Contents: Read and write.", "Срок действия выберите максимальный и нажмите Generate token.", "Скопируйте токен (начинается с github_pat_) и вставьте ниже."].forEach(t => ol.appendChild(el("li", null, t)));
     d.appendChild(ol);
     const a = el("a", null, "Создать токен на GitHub"); a.href = "https://github.com/settings/personal-access-tokens/new"; a.target = "_blank"; a.rel = "noopener"; a.style.cssText = "display:inline-block;margin-top:8px;color:var(--accent)";
-    d.appendChild(a); panel.appendChild(d);
-    panel.appendChild(field("Токен GitHub", "password", "fTok"));
+    d.appendChild(a); authBody.appendChild(d);
+    authBody.appendChild(field("Токен GitHub", "password", "fTok"));
   }
-  if (mode === "login") panel.appendChild(field("Пароль", "password", "fPw"));
+  if (mode === "login") authBody.appendChild(field("Пароль", "password", "fPw"));
   if (mode === "setup" || mode === "change") {
-    panel.appendChild(field(mode === "setup" ? "Придумайте пароль" : "Новый пароль", "password", "fPw", "Не короче 10 символов. Чем длиннее, тем лучше: фраза из нескольких слов подойдёт."));
-    panel.appendChild(field("Повторите пароль", "password", "fPw2"));
+    authBody.appendChild(field(mode === "setup" ? "Придумайте пароль" : "Новый пароль", "password", "fPw", "Не короче 10 символов. Чем длиннее, тем лучше: фраза из нескольких слов подойдёт."));
+    authBody.appendChild(field("Повторите пароль", "password", "fPw2"));
   }
-  panel.appendChild(msg);
+  authBody.appendChild(msg);
   const go = el("button", "btn primary", mode === "login" ? "Войти" : "Сохранить"); go.type = "button";
-  panel.appendChild(go);
+  authBody.appendChild(go);
   const run = async () => {
+    if (go.disabled || !dialog.open) return;
     msg.hidden = true; go.disabled = true;
     try {
-      const pw = $("#fPw").value;
+      const pw = authBody.querySelector("#fPw").value;
       if (mode === "login") {
         try { TOKEN = await decToken(AUTH, pw); } catch (e) { TOKEN = null; return fail("Неверный пароль."); }
         const r = await ghGet("config.json").catch(() => null);
@@ -869,25 +900,40 @@ function showAuth(mode) {
         AUTH = obj;
         const r = await ghGet("config.json").catch(() => null); if (r) { if (r.sha) cfgSha = r.sha; applySaved(r.json.cfg); repaintAll(); }
       }
-      if (pendingTable) { N.forEach(n => { cfg[n.id] = pendingTable[n.id]; n.t = cfg[n.id].uname || cfg[n.id].name || n.t0; dirty.add(n.id); }); pendingTable = null; repaintAll(); store.save(); }
+      dialog.close();
       editing = true; updateAuthBtn(); setStatus(mode === "change" ? "Пароль изменён" : "Режим правки включён", 3000); renderPanel();
+      if (pendingRulesFile) {
+        const file = pendingRulesFile; pendingRulesFile = null;
+        await loadRulesFile(file);
+      }
     } catch (e) { fail("Ошибка: " + (e.message || e)); }
     finally { go.disabled = false; }
   };
   go.addEventListener("click", run);
-  panel.onkeydown = e => { if (e.key === "Enter" && e.target.tagName === "INPUT") run(); };
-  const first = panel.querySelector("input"); if (first) first.focus();
+  authBody.onkeydown = e => { if (e.key === "Enter" && e.target.tagName === "INPUT") { e.preventDefault(); run(); } };
+  const first = authBody.querySelector("input"); if (first) first.focus();
 }
+$("#authDialog").addEventListener("close", () => { if (!TOKEN) pendingRulesFile = null; });
 async function initRemote() {
-  try {
-    const [c, a] = await Promise.all([ghGet("config.json").catch(e => { authUnknown = true; throw e; }), ghGet("auth.json")]);
-    AUTH = a ? a.json : null; authUnknown = false;
-    if (c) { if (c.sha) cfgSha = c.sha; applySaved(c.json.cfg); repaintAll(); }
-  } catch (e) { authUnknown = true; setStatus("Не удалось загрузить общие критерии: " + e.message, 8000); }
-  const tick = () => { if (document.hidden || editing || saving || dirty.size) return; pullConfig().catch(() => {}); };
-  setInterval(tick, 150000);
-  document.addEventListener("visibilitychange", tick);
-  startShared();
+  if (remoteInit) return remoteInit;
+  remoteInit = (async () => {
+    try {
+      const [c, a] = await Promise.all([ghGet("config.json"), ghGet("auth.json")]);
+      AUTH = a ? a.json : null; authUnknown = false;
+      if (c) { if (c.sha) cfgSha = c.sha; applySaved(c.json.cfg); repaintAll(); }
+    } catch (e) { authUnknown = true; setStatus("Не удалось загрузить общие критерии: " + e.message, 8000); }
+    finally { remoteLoaded = true; }
+    if (!remoteTimer) {
+      const tick = () => {
+        if (document.hidden || editing || saving || rulesBusy || dirty.size) return;
+        pullConfig().catch(() => {});
+      };
+      remoteTimer = setInterval(tick, 150000);
+      document.addEventListener("visibilitychange", tick);
+    }
+    startShared();
+  })();
+  try { await remoteInit; } finally { remoteInit = null; }
 }
 
 /* ---------- nodes and edges ---------- */
@@ -2042,26 +2088,91 @@ function parseRulesTable(wb) {
   return { blocks, warns, missing, made };
 }
 async function loadRulesFile(file) {
-  if (typeof XLSX === "undefined") { setStatus("Не загрузилась библиотека чтения Excel", 5000); return; }
+  if (rulesBusy) { setStatus("Дождитесь завершения загрузки правил", 4000); return; }
+  if (REMOTE && !remoteLoaded) await initRemote();
+  if (REMOTE && !TOKEN) {
+    pendingRulesFile = file;
+    setStatus("Войдите для правки. После входа выбранная таблица загрузится автоматически.", 7000);
+    showAuth(); return;
+  }
+  rulesBusy = true;
   const info = $("#rulesInfo");
+  let previous = null, applied = false, oldDirty = null;
   try {
+    await ensureXlsx();
+    if (configSavePromise) await configSavePromise;
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    loadProgress("Читаю таблицу правил…"); await tick();
     const wb = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
+    previous = JSON.parse(JSON.stringify(cfg)); oldDirty = new Set(dirty);
     const { blocks, warns, missing, made } = parseRulesTable(wb);
+    if (!Object.keys(blocks).length) throw new Error("На листе «Правила» нет подходящих строк. Проверьте коды блоков и родителей.");
     Object.entries(blocks).forEach(([code, b]) => {
       const n = byId[code], d = cfg[code], nm = b.name && b.name !== n.t0 ? b.name : "";
-      cfg[code] = { c: b.rows, q: d.q, n: d.n, l: /или/i.test(b.logic) ? "or" : "", from: b.from, sub: b.sub, name: nm, txt: d.txt || null, uname: d.uname || "", pos: d.pos || null, links: b.links || d.links || [], rets: b.rets || (Array.isArray(d.rets) ? d.rets : null), ps: Array.isArray(d.ps) ? d.ps : [], color: b.color !== null ? b.color : (d.color || "") };
+      cfg[code] = {
+        ...d,
+        c: b.rows, l: /или/i.test(b.logic) ? "or" : "", from: b.from, sub: b.sub, name: nm,
+        links: b.links === null ? (d.links || []) : b.links,
+        rets: b.rets === null ? (Array.isArray(d.rets) ? d.rets : null) : b.rets,
+        color: b.color === null ? (d.color || "") : b.color
+      };
       n.t = cfg[code].uname || nm || n.t0;
     });
     cfg.__v = 2;
-    if (typeof dirty !== "undefined") N.forEach(n => dirty.add(n.id));
+    Object.keys(cfg).forEach(id => { if (JSON.stringify(cfg[id]) !== JSON.stringify(previous[id])) dirty.add(id); });
     relayout(); repaintAll();
+    applied = true;
     info.hidden = false; info.replaceChildren();
-    const h = el("span"); h.appendChild(el("b", null, "Таблица правил: ")); h.appendChild(document.createTextNode(file.name + ", блоков загружено " + Object.keys(blocks).length + " из " + N.length + (made && made.length ? ", создано новых: " + made.join(", ") : "") + (missing.length ? " (не в таблице, остались прежними: " + missing.join(", ") + ")" : "") + "."));
-    info.appendChild(h); warns.slice(0, 8).forEach(w => info.appendChild(el("span", "w", w))); if (warns.length > 8) info.appendChild(el("span", "w", "и ещё замечаний: " + (warns.length - 8)));
-    const snap = () => Object.fromEntries(N.map(n => [n.id, JSON.parse(JSON.stringify(cfg[n.id]))]));
-    if (typeof REMOTE !== "undefined" && REMOTE && !TOKEN) { pendingTable = snap(); setStatus("Правила применены только у вас. Введите пароль, чтобы сохранить для всех", 8000); showAuth(); }
-    else { setStatus("Правила применены, сохраняю…"); store.save(); }
-  } catch (e) { setStatus("Не удалось прочитать таблицу правил: " + (e.message || e), 7000); }
+    const h = el("span"); h.appendChild(el("b", null, "Таблица правил: "));
+    h.appendChild(document.createTextNode(file.name + ", блоков загружено " + Object.keys(blocks).length + " из " + N.length
+      + (made.length ? ", создано новых: " + made.join(", ") : "")
+      + (missing.length ? " (не в таблице, остались прежними: " + missing.join(", ") + ")" : "") + "."));
+    info.appendChild(h);
+    warns.slice(0, 8).forEach(w => info.appendChild(el("span", "w", w)));
+    if (warns.length > 8) info.appendChild(el("span", "w", "и ещё замечаний: " + (warns.length - 8)));
+    loadProgress("Сохраняю правила…");
+    const saved = await store.save();
+    if (REMOTE && saved !== true) {
+      setStatus("Таблица прочитана и применена в этой вкладке. Сохранить для всех не удалось, проверьте доступ к GitHub и повторите загрузку.", 12000);
+      return;
+    }
+    setStatus(REMOTE ? "Таблица правил загружена и сохранена для всех" : "Таблица правил загружена", 7000);
+  } catch (e) {
+    if (previous && !applied) {
+      applySaved(previous); dirty.clear(); oldDirty.forEach(id => dirty.add(id)); repaintAll();
+    }
+    setStatus((applied ? "Не удалось сохранить таблицу правил: " : "Не удалось загрузить таблицу правил: ") + (e.message || e), 10000);
+  } finally { rulesBusy = false; loadProgress(); }
+}
+let xlsxLoading = null;
+async function ensureXlsx() {
+  if (typeof XLSX !== "undefined") return;
+  if (xlsxLoading) return xlsxLoading;
+  xlsxLoading = (async () => {
+    for (const url of [
+      "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js",
+      "https://unpkg.com/xlsx@0.18.5/dist/xlsx.full.min.js"
+    ]) {
+      try {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          let timer;
+          const finish = error => {
+            clearTimeout(timer); script.onload = null; script.onerror = null;
+            if (error) { script.remove(); reject(error); } else resolve();
+          };
+          script.src = url; script.async = true;
+          script.onload = () => finish();
+          script.onerror = () => finish(new Error("Не удалось загрузить библиотеку Excel"));
+          timer = setTimeout(() => finish(new Error("Время загрузки библиотеки Excel истекло")), 8000);
+          document.head.appendChild(script);
+        });
+        if (typeof XLSX !== "undefined") return;
+      } catch (e) {}
+    }
+    throw new Error("Библиотека Excel недоступна. Проверьте подключение и повторите загрузку.");
+  })();
+  try { await xlsxLoading; } finally { xlsxLoading = null; }
 }
 $("#rulesFile").addEventListener("change", e => { const f = e.target.files[0]; if (f) loadRulesFile(f); e.target.value = ""; });
 
