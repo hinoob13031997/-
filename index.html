@@ -227,6 +227,11 @@ ul.crit li.q::before { background: var(--warn); border-radius: 50%; }
 .tile .num { font-size: 30px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .tile .sub { font-size: 12.5px; color: var(--muted); }
 .tile .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.registry-state { font-size: 12px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+#registryProgress { width: 100%; height: 7px; accent-color: var(--accent); }
+.registry-preview-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 5px; }
+.registry-preview-actions .hint { margin: 0; }
+.registry-state[hidden], #registryProgress[hidden] { display: none !important; }
 .prev { overflow: auto; max-height: 220px; border: 1px solid var(--line); border-radius: 8px; }
 .prev table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
 .prev th, .prev td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; font-variant-numeric: tabular-nums; }
@@ -1652,6 +1657,8 @@ function computeSets(base) {
   return { res: RES, own: OWN };
 }
 function recalc() {
+  if (registryJob && !registryJob.busy && registryJob.source !== DATA) registryJob = null;
+  if (registryPreview && registryPreview.source !== DATA) stopRegistryPreview();
   comparisonBadges.clear();
   if (!DATA) { RES = null; OWN = {}; return; }
   if (DATA.shared) { const before = [...STALE].join(); sharedRecalc(); if ([...STALE].join() !== before) sharedInfo(); }
@@ -1697,13 +1704,26 @@ async function entryStream(file, ent, prog) {
   else if (ent.method !== 0) throw new Error("неизвестный способ сжатия в файле");
   return s.pipeThrough(new TextDecoderStream());
 }
-async function streamText(file, ent, onText, prog) {
+async function streamText(file, ent, onText, prog, signal) {
+  signal?.throwIfAborted();
   const rd = (await entryStream(file, ent, prog)).getReader();
-  let t0 = performance.now();
-  for (;;) {
-    const { value, done } = await rd.read(); if (done) break;
-    if (onText(value) === false) { try { await rd.cancel(); } catch (e) {} break; }
-    if (performance.now() - t0 > 80) { await tick(); t0 = performance.now(); }
+  let t0 = performance.now(), done = false;
+  const cancel = () => { try { rd.cancel().catch(() => {}); } catch (e) {} };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    for (;;) {
+      const result = await rd.read();
+      signal?.throwIfAborted();
+      if (result.done) { done = true; break; }
+      // Остановка после нужных строк не должна ждать распаковки оставшейся части листа.
+      if (onText(result.value) === false) break;
+      if (performance.now() - t0 > 80) { await tick(); t0 = performance.now(); }
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    if (!done) cancel();
+    try { rd.releaseLock(); } catch (e) {}
   }
 }
 async function readWhole(file, ent) { let s = ""; await streamText(file, ent, t => { s += t; }); return s; }
@@ -1754,7 +1774,7 @@ function serialToDate(v, d1904) {
 }
 const hasVal = vals => { for (let i = 0; i < vals.length; i++) { const v = vals[i]; if (v != null && (typeof v !== "string" || v.trim() !== "")) return true; } return false; };
 /* читает лист потоком: onHeader(vals) для первой непустой строки, onRow(i, vals) для остальных непустых; false из onRow останавливает чтение */
-async function forEachDataRow(file, ctx, path, onHeader, onRow, prog) {
+async function forEachDataRow(file, ctx, path, onHeader, onRow, prog, signal) {
   let buf = "", header = false, i = -1;
   const rowRe = /<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g, cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
   const { shared, isDate, date1904 } = ctx;
@@ -1783,7 +1803,7 @@ async function forEachDataRow(file, ctx, path, onHeader, onRow, prog) {
       i++; if (onRow(i, vals) === false) return false;
     }
     buf = buf.slice(last);
-  }, prog);
+  }, prog, signal);
 }
 function neededColNames() {
   const s = new Set(["Дата смерти", "Сумма долга + ГП Остаток", ID_COL, CESSION_COL]);
@@ -1836,7 +1856,6 @@ async function bigLoad(file, sheetName, ctx0) {
     paintCessions();
     loadProgress("Считаю воронку…");
     await tick();
-    previewCache = {};
     const ss = $("#sheetSel"); ss.replaceChildren(); DATA.sheets.forEach(s => ss.appendChild(new Option(s, s))); ss.value = sh.name; ss.hidden = DATA.sheets.length < 2;
     bigBusy = false;
     recalc();
@@ -1855,16 +1874,20 @@ function bigMissing() {
   for (const nm of neededColNames()) { const i = colIdx(nm); if (i >= 0 && !DATA.loaded.has(i)) return true; }
   return false;
 }
-let previewCache = {};
-async function bigPreview(id) {
-  const key = id + ":" + RES[id].length + ":" + RES[id][0];
-  if (previewCache[key]) return previewCache[key];
-  const idx = RES[id].slice(0, 10), out = []; let p = 0;
-  if (!idx.length) return out;
-  await forEachDataRow(DATA.f, DATA.ctx, DATA.ctx.sheets.find(s => s.name === DATA.sheet).path, () => {}, (i, vals) => {
-    if (i === idx[p]) { out.push(Array.from({ length: DATA.cols.length }, (_, c) => vals[c] === undefined ? null : vals[c])); p++; if (p >= idx.length) return false; }
-  });
-  return previewCache[key] = out;
+// Снимок источника и индексов: изменение выбранного блока или фильтров не смешивает строки.
+async function bigPreview(source, indices, signal) {
+  const out = []; let p = 0;
+  if (!indices.length) return out;
+  const sheet = source.ctx.sheets.find(s => s.name === source.sheet);
+  if (!sheet) throw new Error("Не найден лист Excel");
+  await forEachDataRow(source.f, source.ctx, sheet.path, () => {}, (i, vals) => {
+    if (i === indices[p]) {
+      out.push(Array.from({ length: source.cols.length }, (_, c) => vals[c] === undefined ? null : vals[c]));
+      if (++p >= indices.length) return false;
+    }
+  }, undefined, signal);
+  if (out.length !== indices.length) throw new Error("Прочитано не все строки предпросмотра");
+  return out;
 }
 const csvCell = v => { if (v == null) return ""; let s = v instanceof Date ? fmtCell(v) : typeof v === "number" ? String(v).replace(".", ",") : String(v); return /[;"\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
 const csvLine = a => a.map(csvCell).join(";") + "\r\n";
@@ -1872,8 +1895,8 @@ async function saveBlob(blob, filename) {
   try {
     if (DL) await DL.save({ filename, data: new Uint8Array(await blob.arrayBuffer()) });
     else { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 20000); }
-    setStatus("Файл сохранён", 2500);
-  } catch (e) { setStatus(e && e.code === "declined" ? "Скачивание отменено" : "Не удалось сохранить файл" + (e && e.message ? ": " + e.message : ""), 5000); }
+    setStatus("Файл передан на скачивание", 2500); return true;
+  } catch (e) { setStatus(e && e.code === "declined" ? "Скачивание отменено" : "Не удалось сохранить файл" + (e && e.message ? ": " + e.message : ""), 5000); return false; }
 }
 /* pick(i, vals) -> массив строк для записи (может быть пустым); until — номер строки, после которой можно остановиться */
 async function bigCsv(headLine, pick, until, filename) {
@@ -1890,9 +1913,28 @@ async function bigCsv(headLine, pick, until, filename) {
   return count;
 }
 const fullRow = vals => Array.from({ length: DATA.cols.length }, (_, c) => vals[c] === undefined ? null : vals[c]);
-async function bigDownloadBlock(id) {
-  const idx = RES[id]; if (!idx.length) return; let p = 0;
-  await bigCsv(csvLine(DATA.cols), (i, vals) => { if (idx[p] === i) { p++; return [fullRow(vals)]; } return []; }, idx[idx.length - 1], "Реестр - " + safeName(byId[id].t) + ".csv");
+// Собираем полный реестр из исходного листа, не из сокращённого кэша правил.
+async function buildBigBlockRegistry(source, indices, progress) {
+  const sheet = source.ctx.sheets.find(s => s.name === source.sheet);
+  if (!sheet) throw new Error("Не найден лист Excel");
+  const parts = ["\uFEFF" + csvLine(source.cols)];
+  let p = 0, buf = [], lastProgress = 0;
+  if (indices.length) await forEachDataRow(source.f, source.ctx, sheet.path, () => {}, (i, vals) => {
+    if (i === indices[p]) {
+      buf.push(csvLine(Array.from({ length: source.cols.length }, (_, c) => vals[c] === undefined ? null : vals[c])));
+      p++;
+      if (buf.length >= 2000) { parts.push(buf.join("")); buf = []; }
+    }
+    if (p === indices.length) return false;
+    if (i % 1024 === 0) {
+      const now = performance.now();
+      if (now - lastProgress >= 250) { lastProgress = now; progress(Math.min(99, Math.floor((i + 1) / (indices[indices.length - 1] + 1) * 100)), p); }
+    }
+  });
+  if (p !== indices.length) throw new Error("Прочитано " + nf.format(p) + " из " + nf.format(indices.length) + " строк. Реестр не сохранён, чтобы исключить потерю данных.");
+  parts.push(buf.join(""));
+  progress(100, p);
+  return new Blob(parts, { type: "text/csv;charset=utf-8" });
 }
 async function bigDownloadAll() {
   const deep = $("#allMode").value === "deep";
@@ -2473,14 +2515,64 @@ async function saveBook(wb, filename) {
 }
 function critText(id) { return cfg[id].c.map(c => c.t + (c.r ? " [" + describeRule(c.r) + "]" : "")).join("; "); }
 function pathText(id) { return pathTo(id).map(n => n.t).join(" > "); }
+// Одна операция подготовки за раз; готовый файл можно скачать повторно без перечитывания.
+let registryJob = null;
+const registryMatches = (job, source, id, indices) => !!job && job.source === source && job.id === id && job.indices === indices;
+async function buildMemoryBlockCsv(source, indices, progress) {
+  const parts = ["\uFEFF" + csvLine(source.cols)]; let buf = [];
+  for (let p = 0; p < indices.length; p++) {
+    const row = source.rows[indices[p]];
+    if (!row) throw new Error("Не найдена строка " + (indices[p] + 1));
+    buf.push(csvLine(row));
+    if (buf.length >= 2000) { parts.push(buf.join("")); buf = []; progress(Math.floor((p + 1) / indices.length * 100), p + 1); await tick(); }
+  }
+  parts.push(buf.join("")); progress(100, indices.length);
+  return new Blob(parts, { type: "text/csv;charset=utf-8" });
+}
 async function downloadBlock(id) {
-  if (!RES) return;
-  if (DATA.big) return bigDownloadBlock(id);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheetFrom(aoa(RES[id])), "Реестр");
-  const info = [["Блок", byId[id].t], ["Путь", pathText(id)], ["Должников", RES[id].length], ["Файл-источник", DATA.file], ["Критерии блока", critText(id)]];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(info), "О выборке");
-  await saveBook(wb, "Реестр - " + safeName(byId[id].t) + ".xlsx");
+  if (!DATA || !RES || !RES[id]?.length || (byId[id]?.p && !OWN[id]) || (DATA.shared && STALE.has(id))) return;
+  if (registryJob?.busy) return;
+  const sourceRef = DATA, source = { ...DATA }, indices = RES[id], name = "Реестр - " + safeName(byId[id].t);
+  if (registryMatches(registryJob, sourceRef, id, indices) && registryJob.blob) {
+    const job = registryJob; job.busy = true; job.message = "Передаю файл на скачивание…"; renderRegistryDownloadState();
+    const ok = await saveBlob(job.blob, job.filename);
+    job.busy = false; job.message = ok ? "Файл передан на скачивание. Если браузер не сохранил его, нажмите ещё раз." : "Не удалось скачать файл. Можно повторить без подготовки.";
+    renderRegistryDownloadState(); return;
+  }
+  const job = registryJob = { source: sourceRef, id, indices, busy: true, percent: 0, message: "Подготавливаю реестр…", blob: null, filename: "", error: false };
+  renderRegistryDownloadState();
+  const progress = (percent, count) => {
+    job.percent = percent;
+    job.message = "Подготовка реестра: " + percent + "% · строк " + nf.format(count) + " из " + nf.format(indices.length);
+    renderRegistryDownloadState(); setStatus(job.message);
+  };
+  try {
+    // Считываем метаданные сразу, чтобы смена блока не меняла лист «О выборке».
+    const info = [["Блок", byId[id].t], ["Путь", pathText(id)], ["Должников", indices.length], ["Файл-источник", source.file], ["Критерии блока", critText(id)]];
+    await tick(); // сначала отображаем состояние кнопки
+    if (source.big) {
+      job.filename = name + ".csv"; job.blob = await buildBigBlockRegistry(source, indices, progress);
+    } else {
+      // Для обычных выборок сохраняем Excel. Если библиотека недоступна или выборка очень велика — CSV со всеми строками.
+      if (typeof XLSX !== "undefined" && indices.length <= 100000) {
+        try {
+          const wb = XLSX.utils.book_new();
+          const rows = [source.cols.slice()]; for (const i of indices) { if (!source.rows[i]) throw new Error("Не найдена строка"); rows.push(source.rows[i]); }
+          XLSX.utils.book_append_sheet(wb, sheetFrom(rows), "Реестр");
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(info), "О выборке");
+          const bytes = XLSX.write(wb, { bookType: "xlsx", type: "array", cellDates: true });
+          job.filename = name + ".xlsx"; job.blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+        } catch (error) { console.warn("Excel: сохраняю реестр в CSV", error); }
+      }
+      if (!job.blob) { job.filename = name + ".csv"; job.blob = await buildMemoryBlockCsv(source, indices, progress); }
+    }
+    job.percent = 100; job.message = "Реестр готов. Передаю на скачивание…"; renderRegistryDownloadState();
+    const ok = await saveBlob(job.blob, job.filename);
+    job.message = ok ? "Готово: " + nf.format(indices.length) + " строк · " + job.filename.split(".").pop().toUpperCase() + ". Если файл не появился, нажмите «Скачать ещё раз»." : "Не удалось скачать готовый файл. Нажмите «Скачать ещё раз».";
+  } catch (error) {
+    job.error = true; job.message = "Не удалось подготовить реестр: " + (error?.message || String(error)) + ". Попробуйте ещё раз.";
+    console.error("Скачивание реестра", error); setStatus(job.message, 8000);
+  } finally { job.busy = false; if (registryJob === job && DATA !== sourceRef) registryJob = null; renderRegistryDownloadState(); }
 }
 async function downloadAll() {
   if (!RES) return;
@@ -2937,7 +3029,7 @@ function applyShared(j) {
   SH = { sets: {}, own: j.own || {}, map: j.map || {}, sig: j.sig || null, why: uw.why, whyLabels: uw.labels };
   Object.entries(j.map).forEach(([id, k]) => { SH.sets[id] = dec[k]; });
   DATA = { file: j.file, shared: { ver: j.ver, at: j.at, n }, cols, rows, sheet: j.sheet || "", sheets: [] };
-  previewCache = {}; buildCaches(); readCessions(); paintCessions(); SHARED_VER = j.ver; sharedNotified = j.ver;
+  buildCaches(); readCessions(); paintCessions(); SHARED_VER = j.ver; sharedNotified = j.ver;
   $("#sheetSel").hidden = true;
   recalc();
   sharedInfo();
@@ -3090,7 +3182,7 @@ let flowOpen = false;
 try { flowOpen = localStorage.getItem("funnel-flow-open") === "1"; } catch (e) {}
 function flowSection() {
   const d = el("details", "flow"); d.id = "flow"; d.open = flowOpen; d.hidden = true;
-  d.addEventListener("toggle", () => { flowOpen = d.open; try { localStorage.setItem("funnel-flow-open", flowOpen ? "1" : "0"); } catch (e) {} if (flowOpen) updateFlow(); });
+  d.addEventListener("toggle", () => { if (!d.isConnected || $("#flow") !== d) return; flowOpen = d.open; try { localStorage.setItem("funnel-flow-open", flowOpen ? "1" : "0"); } catch (e) {} if (flowOpen) schedulePanelFlow(); });
   return d;
 }
 function idOf(i) {
@@ -3214,48 +3306,123 @@ function dataBlock(id) {
   t.appendChild(el("div", "sub")).id = "tileSub";
   const acts = el("div", "acts");
   const dl = el("button", "btn primary", "Скачать реестр блока"); dl.type = "button"; dl.id = "dlBlock";
-  dl.addEventListener("click", () => downloadBlock(sel)); acts.appendChild(dl);
+  dl.addEventListener("click", () => downloadBlock(id)); acts.appendChild(dl);
   t.appendChild(acts);
+  const state = el("div", "registry-state"); state.id = "registryState"; state.setAttribute("role", "status"); state.hidden = true; t.appendChild(state);
+  const progress = el("progress"); progress.id = "registryProgress"; progress.max = 100; progress.setAttribute("aria-label", "Подготовка реестра"); progress.hidden = true; t.appendChild(progress);
   const pv = el("div", "prev"); pv.id = "prev"; t.appendChild(pv);
+  const full = el("div", "registry-preview-actions"); full.id = "previewActions"; t.appendChild(full);
   const wrap = el("div", "regwrap");
   const hd = el("button", "reghd"); hd.type = "button"; hd.setAttribute("aria-controls", "tile");
   const paint = () => { hd.textContent = (regOpen ? "▾" : "▸") + "  Реестр для скачивания"; hd.setAttribute("aria-expanded", String(regOpen)); t.hidden = !regOpen; };
-  hd.addEventListener("click", () => { regOpen = !regOpen; paint(); });
+  hd.addEventListener("click", () => { regOpen = !regOpen; paint(); if (regOpen) updatePanelData(); else stopRegistryPreview(); });
   paint(); wrap.appendChild(hd); wrap.appendChild(t);
   return wrap;
 }
+let registryPreview = null;
+function renderRegistryDownloadState() {
+  const button = $("#dlBlock"), status = $("#registryState"), progress = $("#registryProgress");
+  if (!button || !status || !progress || panel.hidden || !DATA || !RES || !byId[sel]) return;
+  const job = registryJob, indices = RES[sel], same = registryMatches(job, DATA, sel, indices);
+  const unavailable = !indices?.length || !!(byId[sel].p && !OWN[sel]) || !!(DATA.shared && STALE.has(sel));
+  button.disabled = unavailable || !!job?.busy;
+  button.textContent = job?.busy && same ? "Готовлю реестр…" : same && job.blob ? "Скачать ещё раз" : same && job.error ? "Повторить скачивание" : "Скачать реестр блока";
+  status.hidden = !(same || job?.busy);
+  status.textContent = same ? job.message : job?.busy ? "Подготавливается реестр другого блока. Дождитесь окончания." : "";
+  status.classList.toggle("warn-note", !!(same && job.error));
+  progress.hidden = !(job?.busy && same);
+  if (!progress.hidden) progress.value = job.percent || 0;
+}
+function stopRegistryPreview() {
+  if (registryPreview?.busy) registryPreview.controller.abort();
+  registryPreview = null;
+}
+function previewColumns(source) {
+  // ID всегда первый в предпросмотре, независимо от положения в исходном Excel.
+  const ids = idColumns().map(c => source.cols.indexOf(c)).filter(i => i >= 0);
+  return [...new Set([...ids, ...source.cols.map((_, i) => i)])];
+}
+function drawRegistryPreview(pv, columns, rows, order) {
+  pv.replaceChildren();
+  const table = el("table"), th = el("tr"), body = el("tbody");
+  order.forEach(i => th.appendChild(el("th", null, columns[i])));
+  table.appendChild(el("thead")).appendChild(th);
+  rows.forEach(row => { const tr = el("tr"); order.forEach(i => tr.appendChild(el("td", null, fmtCell(row?.[i])))); body.appendChild(tr); });
+  table.appendChild(body); pv.appendChild(table);
+}
+function getRegistryPreview(source, id, indices) {
+  const first = indices.slice(0, 10), key = first.join(",");
+  if (!registryPreview || registryPreview.source !== source || registryPreview.id !== id || registryPreview.key !== key || registryPreview.sheet !== source.sheet || registryPreview.rowsRef !== source.rows || registryPreview.colsRef !== source.cols) {
+    stopRegistryPreview();
+    registryPreview = { source, id, key, first, sheet: source.sheet, rowsRef: source.rows, colsRef: source.cols, busy: false, rows: null, error: "", controller: null };
+  }
+  return registryPreview;
+}
+function renderRegistryPreview(pv, actions, source, id, indices) {
+  const job = getRegistryPreview(source, id, indices);
+  // Recalc с прежними строками не перерисовывает таблицу, не сбрасывает прокрутку и не повторяет чтение.
+  const state = job.rows ? "full" : job.busy ? "busy" : job.error ? "error:" + job.error : "ids";
+  if (pv._registryPreview === job && pv._registryState === state) return;
+  pv._registryPreview = job; pv._registryState = state;
+  pv.replaceChildren(); actions.replaceChildren();
+  if (!indices.length) { pv.appendChild(el("p", "empty", "В блоке нет строк.")); return; }
+  if (!source.big || job.rows) {
+    const rows = job.rows || job.first.map(i => source.rows[i]);
+    drawRegistryPreview(pv, source.cols, rows, previewColumns(source));
+    actions.appendChild(el("p", "hint", "Первые " + rows.length + " строк реестра." + (idColumns().length ? " ID показаны первыми." : "")));
+    return;
+  }
+  if (source.idRaw) {
+    drawRegistryPreview(pv, [realCol(ID_COL) || ID_COL], job.first.map(i => [source.idRaw[i]]), [0]);
+    actions.appendChild(el("p", "hint", "Первые " + job.first.length + " ID. Полные строки большого Excel читаются отдельно."));
+  } else pv.appendChild(el("p", "empty", "ID не сохранены в быстром кэше. Откройте полный предпросмотр."));
+  const more = el("button", "mini", job.busy ? "Читаю полные строки…" : job.error ? "Повторить полный предпросмотр" : "Показать все столбцы"); more.type = "button"; more.disabled = job.busy;
+  more.addEventListener("click", async () => {
+    if (registryPreview !== job || DATA !== source || sel !== id || job.busy) return;
+    job.busy = true; job.error = ""; job.controller = new AbortController();
+    renderRegistryPreview(pv, actions, source, id, indices);
+    try { job.rows = await bigPreview(source, job.first, job.controller.signal); }
+    catch (error) { if (!job.controller.signal.aborted) job.error = error?.message || String(error); }
+    finally {
+      job.busy = false;
+      if (registryPreview === job && !panel.hidden && DATA === source && sel === id) {
+        const current = $("#prev"), controls = $("#previewActions");
+        if (current && controls && RES?.[id]) renderRegistryPreview(current, controls, source, id, RES[id]);
+      }
+    }
+  });
+  actions.appendChild(more);
+  if (job.error) actions.appendChild(el("p", "warn-note", "Не удалось прочитать полные строки: " + job.error));
+}
 function updatePanelData() {
-  if (panel.hidden) return;
-  try { updateFlow(); } catch (e) { console.error(e); }
-  const num = $("#tileNum"); if (!num || !sel) return;
-  if (!RES[sel]) RES[sel] = [];
-  const id = sel, rows = RES[id].length, total = RES.root.length;
+  if (panel.hidden || !DATA || !RES || !sel || !byId[sel]) return;
+  const num = $("#tileNum"), pv = $("#prev"), actions = $("#previewActions");
+  if (!num || !pv || !actions) return;
+  const id = sel, indices = RES[id] || [], rows = indices.length, total = RES.root?.length || 0;
   if (DATA.shared && STALE.has(id)) {
     num.textContent = "?";
     $("#tileSub").textContent = "Блок создан или его правила изменены после публикации общих данных (" + fmtWhen(DATA.shared.at) + "), поэтому числа по нему нет. Загрузите выгрузку и снова нажмите «Опубликовать для всех».";
-    $("#dlBlock").disabled = true; $("#prev").replaceChildren(); return;
+    stopRegistryPreview(); pv.replaceChildren(); actions.replaceChildren(); renderRegistryDownloadState();
+  } else {
+    const nd = byId[id].p && !OWN[id];
+    num.textContent = nd ? "—" : nf.format(rows);
+    const pct = total ? (rows / total * 100) : 0;
+    $("#tileSub").textContent = "из " + nf.format(total) + ((deathMonth || deadMode || minAmt > 0 || selectedCessions.size) ? " должников (с учётом фильтров, " : " строк файла (") + pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + "%)" + (nd ? ". Для этого блока в файле нет данных. Задайте критерии в таблице правил, иначе число не считается." : "");
+    renderRegistryDownloadState();
+    if (regOpen) renderRegistryPreview(pv, actions, DATA, id, indices);
   }
-  const nd = byId[id].p && !OWN[id];
-  num.textContent = nd ? "—" : nf.format(rows);
-  const pct = total ? (rows / total * 100) : 0;
-  $("#tileSub").textContent = "из " + nf.format(total) + ((deathMonth || deadMode || minAmt > 0 || selectedCessions.size) ? " должников (с учётом фильтров, " : " строк файла (") + pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + "%)" + (nd ? ". Для этого блока в файле нет данных. Задайте критерии в таблице правил, иначе число не считается." : "");
-  $("#dlBlock").disabled = rows === 0 || !!nd;
-  const pv = $("#prev"); pv.replaceChildren();
-  if (!rows) { pv.appendChild(el("p", "empty", "В блоке нет строк.")); return; }
-  const draw = rowsArr => {
-    pv.replaceChildren();
-    const tb = el("table"), th = el("tr");
-    DATA.cols.forEach(c => th.appendChild(el("th", null, c))); tb.appendChild(el("thead")).appendChild(th);
-    const body = el("tbody");
-    rowsArr.forEach(r => { const tr = el("tr"); r.forEach(v => tr.appendChild(el("td", null, fmtCell(v)))); body.appendChild(tr); });
-    tb.appendChild(body); pv.appendChild(tb);
-  };
-  if (DATA.big) {
-    pv.appendChild(el("p", "empty", "Загружаю первые строки из файла…"));
-    bigPreview(id).then(r => { if (sel === id && $("#prev") === pv) draw(r); }).catch(() => { if ($("#prev") === pv) { pv.replaceChildren(); pv.appendChild(el("p", "empty", "Не удалось показать строки.")); } });
-    return;
-  }
-  draw(RES[id].slice(0, 10).map(i => DATA.rows[i]));
+  // Вычисление переходов не должно блокировать появление реестра и его кнопок.
+  schedulePanelFlow();
+}
+let panelFlowTimer = null;
+function schedulePanelFlow() {
+  clearTimeout(panelFlowTimer);
+  const target = $("#flow"), source = DATA, selected = sel, results = RES;
+  if (!target) return;
+  panelFlowTimer = setTimeout(() => {
+    if (panel.hidden || $("#flow") !== target || DATA !== source || sel !== selected || RES !== results) return;
+    try { updateFlow(); } catch (error) { console.error("Переходы по блокам", error); }
+  }, 0);
 }
 
 function renderPanel() {
@@ -3263,6 +3430,7 @@ function renderPanel() {
   if (panel.hidden) return;
   panel.onkeydown = null;
   if (!byId[sel]) sel = "dead";
+  if (registryPreview && (registryPreview.source !== DATA || registryPreview.id !== sel || !RES)) stopRegistryPreview();
   const n = byId[sel], c = cfg[sel], path = pathTo(sel);
   panel.replaceChildren();
   const crumbs = el("nav", "crumbs"); crumbs.setAttribute("aria-label", "Путь по воронке");
@@ -3620,6 +3788,7 @@ vp.addEventListener("click", e => {
 // Обычный клик по фону сбрасывает фокус; перетаскивание камеры перехватывается выше.
 vp.addEventListener("click", e => { if (!e.target.closest(".node")) resetBranchFocus(); });
 function setPanelOpen(on) {
+  if (!on) { stopRegistryPreview(); clearTimeout(panelFlowTimer); }
   panel.hidden = !on;
   $(".main").classList.toggle("panel-hidden", !on);
   const button = $("#panelBtn");
