@@ -251,6 +251,11 @@ body { margin: 0; }
 #authBody { display: flex; flex-direction: column; gap: 12px; }
 #authBody h2, #authBody p { margin: 0; }
 #authBody input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
+#addBlockDialog { width: min(460px, calc(100vw - 24px)); overflow: auto; }
+#addBlockBody { display: flex; flex-direction: column; gap: 12px; }
+#addBlockBody h2, #addBlockBody p { margin: 0; }
+#addBlockBody input[type="text"], #addBlockBody select { width: 100%; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
+#addBlockBody .dialog-actions { margin-top: 6px; }
 /* Панель просмотра и диалоги реестров */
 body { margin: 0; }
 h1 { font-size: clamp(20px, 2.4vw, 32px); letter-spacing: -.035em; }
@@ -323,7 +328,7 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 .databar .filter-field, .barmin .databar .filter-field { min-height: 28px; padding: 3px 7px; font-size: 12px; }
 .data-filters { gap: 5px; }
 .barmin .databar .fileinfo { flex: 1 1 100px; font-size: 11px; }
-.barmin .databar #compareBtn:not([hidden]) { display: inline-flex !important; }
+.barmin .databar #compareBtn:not([hidden]), .barmin .databar #addBlk:not([hidden]) { display: inline-flex !important; }
 .barmin .databar .status:empty { display: none; }
 .legend { flex: 0 0 auto; gap: 4px 10px; font-size: 11px; }
 .main { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr) min(340px, 32vw); gap: 6px; align-items: stretch; }
@@ -414,6 +419,9 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 
   <dialog id="authDialog" aria-labelledby="authTitle">
     <div id="authBody"></div>
+  </dialog>
+  <dialog id="addBlockDialog" aria-labelledby="addBlockTitle">
+    <div id="addBlockBody"></div>
   </dialog>
   <dialog id="registryDialog" aria-labelledby="registryTitle">
     <form method="dialog">
@@ -734,7 +742,7 @@ function syncNodes(list) {
   want.forEach(d => {
     const id = String(d.id);
     if (byId[id]) { const n = byId[id]; if (n.custom) { n.t = String(d.t || n.t); n.t0 = n.t; n.k = d.k || n.k; n.w = Number(d.w) || n.w; n.p = d.p || ""; } return; }
-    const n = addNode(d); cfg[n.id] = defCfg(n);
+    const n = addNode(d); cfg[n.id] = cfg[n.id] || defCfg(n);
   });
   N.forEach(n => { if (n.custom && n.p && !byId[n.p]) n.p = ""; });
   cfg.__nodes = N.filter(n => n.custom).map(n => ({ id: n.id, p: n.p, t: n.t, k: n.k, w: n.w }));
@@ -1970,6 +1978,7 @@ async function runIdCheck(list, box) {
 }
 function showIdCheck() {
   editing = false;
+  setPanelOpen(true);
   panel.replaceChildren();
   panel.appendChild(mini("← Назад", () => renderPanel()));
   panel.appendChild(el("h2", null, "Проверить список ID"));
@@ -2011,37 +2020,69 @@ function newCode() { let i = 1; while (byId["U" + i]) i++; return "U" + i; }
 function syncNodeList() { cfg.__nodes = N.filter(x => x.custom).map(x => ({ id: x.id, p: x.p, t: x.t, k: x.k, w: x.w })); }
 function showAddBlock() {
   if (REMOTE && !TOKEN) { setStatus("Войдите для правки, чтобы добавить блок", 4000); showAuth(); return; }
-  editing = true; stage.classList.add("editing");
-  panel.replaceChildren();
-  panel.appendChild(mini("← Назад", () => renderPanel()));
-  panel.appendChild(el("h2", null, "Новый блок"));
-  panel.appendChild(el("p", "hint", "Блок появится под выбранным родителем. Потом его можно перетащить мышью, а критерии отбора задать в таблице правил по коду блока."));
-  const nm = el("input"); nm.type = "text"; nm.style.width = "100%"; nm.placeholder = "Например: Исполнительная надпись нотариуса"; nm.setAttribute("aria-label", "Название блока");
-  panel.appendChild(section("Название", nm));
-  const par = selectEl(N.map(x => [x.id, x.t + " (" + x.id + ")"]), sel || "dead", "Родитель");
-  panel.appendChild(section("Родитель (откуда идёт стрелка)", par));
+  const dialog = $("#addBlockDialog"), body = $("#addBlockBody");
+  if (dialog.open) return;
+  body.replaceChildren();
+  const heading = el("h2", null, "Новый блок"); heading.id = "addBlockTitle"; body.appendChild(heading);
+  body.appendChild(el("p", "hint", "Выберите родителя, название и тип. После создания блок появится на схеме; критерии отбора можно задать по его коду в таблице правил."));
+  const nm = el("input"); nm.type = "text"; nm.placeholder = "Например: Исполнительная надпись нотариуса"; nm.setAttribute("aria-label", "Название блока");
+  body.appendChild(section("Название", nm));
+  const par = selectEl(N.map(x => [x.id, x.t + " (" + x.id + ")"]), byId[sel] ? sel : "dead", "Родитель");
+  body.appendChild(section("Родитель (откуда идёт стрелка)", par));
   const kd = selectEl([["stage", "Этап"], ["group", "Сегмент"], ["result", "Исход суда"], ["root", "Исходная группа"], ["final", "Дальнейшее действие"]], "stage", "Тип блока");
-  panel.appendChild(section("Тип блока", kd));
+  body.appendChild(section("Тип блока", kd));
   let newColor = "";
   const sw = swatches("", k => { newColor = k; sw.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.classList.contains(k ? "sw-" + k : "none")))); });
-  panel.appendChild(section("Цвет заливки", sw));
-  const cd = el("input"); cd.type = "text"; cd.value = newCode(); cd.style.width = "100%"; cd.setAttribute("aria-label", "Код блока");
-  panel.appendChild(section("Код блока (для таблицы правил)", cd));
-  const msg = el("p", "empty"); msg.hidden = true; msg.setAttribute("role", "alert"); panel.appendChild(msg);
+  body.appendChild(section("Цвет заливки", sw));
+  const cd = el("input"); cd.type = "text"; cd.value = newCode(); cd.setAttribute("aria-label", "Код блока");
+  body.appendChild(section("Код блока (для таблицы правил)", cd));
+  const msg = el("p", "empty"); msg.hidden = true; msg.setAttribute("role", "alert"); body.appendChild(msg);
+  const fail = text => { msg.textContent = text; msg.hidden = false; };
+  const cancel = el("button", "btn", "Отмена"); cancel.type = "button"; cancel.addEventListener("click", () => dialog.close());
   const go = el("button", "btn primary", "Создать блок"); go.type = "button";
-  go.addEventListener("click", () => {
-    const t = nm.value.trim(), code = cd.value.trim();
-    if (!t) { msg.textContent = "Впишите название блока"; msg.hidden = false; return; }
-    if (!/^[A-Za-zА-Яа-я0-9_-]+$/.test(code)) { msg.textContent = "Код блока: только буквы, цифры, дефис и подчёркивание"; msg.hidden = false; return; }
-    if (byId[code]) { msg.textContent = "Блок с кодом «" + code + "» уже есть"; msg.hidden = false; return; }
-    const n = addNode({ id: code, p: par.value, t, k: kd.value, w: Math.min(260, Math.max(170, Math.round(t.length * 5.5) + 40)) });
+  go.addEventListener("click", async () => {
+    if (go.disabled || !dialog.open) return;
+    if (REMOTE && !TOKEN) { fail("Режим правки завершён. Войдите заново и повторите добавление."); return; }
+    const t = nm.value.trim(), code = cd.value.trim(), parent = par.value;
+    if (!t) return fail("Впишите название блока");
+    if (!/^[A-Za-zА-Яа-яЁё0-9_-]+$/.test(code)) return fail("Код блока: только буквы, цифры, дефис и подчёркивание");
+    if (byId[code] || Object.hasOwn(cfg, code) || code.startsWith("__") || code === "constructor" || code === "prototype") return fail("Блок с кодом «" + code + "» уже есть или код зарезервирован");
+    if (!byId[parent]) return fail("Выбранный родитель больше не существует. Закройте окно и откройте его заново.");
+    go.disabled = true;
+    const n = addNode({ id: code, p: parent, t, k: kd.value, w: Math.min(260, Math.max(170, Math.round(t.length * 5.5) + 40)) });
     cfg[code] = defCfg(n); cfg[code].color = newColor; syncNodeList();
-    if (typeof dirty !== "undefined") { dirty.add(code); N.forEach(x => dirty.add(x.id)); }
-    relayout(); if (DATA) recalc(); select(code); store.save();
-    setStatus("Блок «" + t + "» создан. Код " + code + " — впишите его в таблицу правил, чтобы задать критерии", 9000);
+    dirty.add(code); dirty.add("__nodes");
+    editing = true;
+    dialog.close();
+    try {
+      relayout();
+      // Снимаем только визуальный фокус, если новый блок создан за пределами выбранной ветки.
+      if (nodeEls[code]?.classList.contains("branch-muted")) { branchFocus = ""; refreshBranchOptions(); paintBranchFocus(); }
+      // Открываем редактор нового блока, даже если подробности были скрыты.
+      if (DATA) recalc();
+      select(code);
+      setPanelOpen(true);
+      revealCreatedBlock(code);
+    } catch (e) {
+      console.error("Не удалось отобразить новый блок", e);
+      setStatus("Блок добавлен в структуру; обновите страницу после сохранения", 8000);
+    }
+    const saved = await store.save();
+    if (!REMOTE || saved) setStatus("Блок «" + t + "» создан" + (REMOTE ? " и сохранён для всех" : "") + ". Код " + code + " — для таблицы правил", 9000);
   });
-  const acts = el("div", "actions"); acts.appendChild(go); panel.appendChild(acts);
-  const first = panel.querySelector("input"); if (first) first.focus();
+  const acts = el("div", "dialog-actions"); acts.append(cancel, go); body.appendChild(acts);
+  dialog.showModal();
+  nm.focus();
+}
+function revealCreatedBlock(id) {
+  const block = byId[id], node = nodeEls[id];
+  if (!block || !node) return;
+  const r = vp.getBoundingClientRect(), b = node.getBoundingClientRect(), pad = 16;
+  if (b.left >= r.left + pad && b.right <= r.right - pad && b.top >= r.top + pad && b.bottom <= r.bottom - pad) return;
+  manual = true;
+  viewX = vp.clientWidth / 2 - block.x * scale;
+  viewY = vp.clientHeight / 2 - (block.y + NH / 2) * scale;
+  updateViewTransform();
 }
 $("#addBlk").addEventListener("click", showAddBlock);
 
