@@ -302,6 +302,38 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
 .node .delta { position: absolute; top: -11px; right: 6px; padding: 1px 5px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--accent); font-size: 11px; font-weight: 700; }
 #comparison .table-scroll { overflow: auto; flex: 1; min-height: 0; margin: 8px 0 12px; isolation: isolate; }
 #comparison thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); box-shadow: 0 1px 0 var(--line); }
+/* Компактное рабочее пространство: холст не участвует в расчёте размеров страницы. */
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body { padding: 6px 8px; }
+.wrap { height: 100%; height: calc(100dvh - 12px); gap: 6px; min-height: 0; overflow: hidden; }
+header { flex: 0 0 auto; align-items: center; gap: 4px 12px; }
+header > div:first-child { min-width: 0; }
+h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
+.stats { margin: 0; font-size: 11px; }
+.tools { gap: 4px; }
+.btn, .zoom button { padding: 5px 9px; font-size: 12px; }
+.databar, .barmin .databar { flex: 0 0 auto; padding: 5px 7px; gap: 4px 6px; border-radius: 10px; }
+.databar .filter-field, .barmin .databar .filter-field { min-height: 28px; padding: 3px 7px; font-size: 12px; }
+.data-filters { gap: 5px; }
+.barmin .databar .fileinfo { flex: 1 1 100px; font-size: 11px; }
+.barmin .databar #compareBtn:not([hidden]) { display: inline-flex !important; }
+.barmin .databar .status:empty { display: none; }
+.legend { flex: 0 0 auto; gap: 4px 10px; font-size: 11px; }
+.main { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr) min(340px, 32vw); gap: 6px; align-items: stretch; }
+.main.panel-hidden { grid-template-columns: minmax(0, 1fr); }
+.board { min-height: 0; min-width: 0; position: relative; border-radius: 10px; overflow: clip; }
+#viewport { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; overflow: clip; }
+#sizer, #sizer:has(.dragging) { width: 100%; height: 100%; overflow: visible; }
+#panel { position: static; min-height: 0; max-height: 100%; overflow: auto; padding: 12px; border-radius: 10px; gap: 10px; }
+#panel[hidden] { display: none !important; }
+#panelBtn[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+@media (max-width: 760px) {
+  .main { grid-template-columns: minmax(0, 1fr); }
+  #panel { position: absolute; right: 0; top: 0; bottom: 0; width: min(340px, 90%); z-index: 4; box-shadow: -4px 0 18px rgb(0 0 0 / .15); }
+  .databar:not(.barmin .databar) { max-height: 42dvh; overflow-y: auto; }
+  .barmin .databar .fileinfo { flex-basis: 100%; }
+  .data-filters { flex-wrap: wrap; }
+}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 
@@ -316,10 +348,11 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
     <div class="tools">
       <button class="btn" id="authBtn" hidden>Войти для правки</button>
       <button class="btn" id="codesBtn" aria-pressed="true" title="Показывать коды блоков на схеме">Коды блоков</button>
+      <button class="btn" id="panelBtn" type="button" aria-controls="panel" aria-expanded="false">Подробности</button>
       <button class="btn" id="openBtn" aria-pressed="false">Открытые вопросы</button>
       <div class="zoom" role="group" aria-label="Масштаб схемы">
         <button id="zOut" aria-label="Уменьшить">−</button>
-        <button id="zFit">По ширине</button>
+        <button id="zFit" title="Вместить всю схему в рабочую область">Вся схема</button>
         <button id="zIn" aria-label="Увеличить">+</button>
       </div>
     </div>
@@ -338,6 +371,9 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
         <option value="">Дата смерти: все</option>
         <option value="old">Смерть: больше 5 мес.</option>
         <option value="recent">Смерть: до 5 мес. включительно</option>
+      </select>
+      <select class="filter-field" id="deathMonth" aria-label="Месяц смерти" disabled>
+        <option value="">Месяц смерти: все</option>
       </select>
       <label class="filter-field" id="amountFilter" title="Минимальная сумма долга">
         <span>Сумма долга, от</span>
@@ -402,7 +438,7 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
     <span>Слева на блоке число критериев, справа число должников</span>
   </div>
 
-  <div class="main">
+  <div class="main panel-hidden">
     <div class="board">
       <div id="viewport"><div id="sizer"><div id="stage">
         <svg id="edges" width="1120" height="830" aria-hidden="true">
@@ -413,13 +449,13 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
         </svg>
       </div></div></div>
     </div>
-    <aside id="panel" aria-live="polite"></aside>
+    <aside id="panel" aria-live="polite" hidden></aside>
   </div>
 </div>
 
 <script>
 
-let W = 1120, H = 830, scale = 1, OX = 0, OY = 0, EW = 1120;
+let W = 1120, H = 830, scale = 1;
 let BB = { x1: 0, x2: 1120, y1: 0, y2: 830 };       /* границы схемы (блоки + линии) в координатах сцены */ const NH = 48, W0 = 1120, H0 = 830;
 /* c: критерии из документа, q: открытые вопросы, n: примечание, d: пояснение к блоку */
 const N = [
@@ -901,7 +937,7 @@ function showAuth(mode) {
         const r = await ghGet("config.json").catch(() => null); if (r) { if (r.sha) cfgSha = r.sha; applySaved(r.json.cfg); repaintAll(); }
       }
       dialog.close();
-      editing = true; updateAuthBtn(); setStatus(mode === "change" ? "Пароль изменён" : "Режим правки включён", 3000); renderPanel();
+      editing = true; updateAuthBtn(); setStatus(mode === "change" ? "Пароль изменён" : "Режим правки включён", 3000); setPanelOpen(true);
       if (pendingRulesFile) {
         const file = pendingRulesFile; pendingRulesFile = null;
         await loadRulesFile(file);
@@ -959,11 +995,9 @@ function relayout(keepView) {
   placeAll(); syncNodeEls(); drawEdges();
   if (typeof refreshResetDel === "function") refreshResetDel();
   stage.style.width = W + "px"; stage.style.height = H + "px";
-  if (keepView) apply(scale, false);                  /* масштаб не трогаем: вернуть всё в экран — кнопка «По ширине» */
+  if (keepView) apply(scale, false);                  /* масштаб не трогаем: вернуть всё в экран — кнопка «Вся схема» */
   else {
-    const sx = vp ? vp.scrollLeft : 0, sy = vp ? vp.scrollTop : 0;
-    if (manual) apply(scale, true); else fit();
-    if (vp) { vp.scrollLeft = sx; vp.scrollTop = sy; }
+    if (manual) apply(scale, false); else fit();
   }
   N.forEach(n => { if (cfg[n.id]) refreshNode(n.id); });
   refreshStats();
@@ -987,7 +1021,7 @@ function dragMoveTo(cx, cy) {
   drag.n.x = nx; drag.n.y = ny;
   placeNodeEls(); drawEdges(); apply(scale, false);
 }
-/* у края поля прокручиваем его сами, пока блок тянут */
+/* у края поля сдвигаем камеру, пока блок тянут */
 function dragAutoScroll(t) {
   if (!drag || !drag.on) return;
   const dt = Math.min(50, drag.t ? t - drag.t : 16); drag.t = t;
@@ -999,10 +1033,8 @@ function dragAutoScroll(t) {
   if (drag.cx < r.left + z) dx = -sp(drag.cx - r.left); else if (drag.cx > r.right - z) dx = sp(r.right - drag.cx);
   if (drag.cy < r.top + z) dy = -sp(drag.cy - r.top); else if (drag.cy > r.bottom - z) dy = sp(r.bottom - drag.cy);
   if (dx || dy) {
-    const k = scale || 1;
-    if (dx > 0 && vp.scrollLeft + vp.clientWidth >= vp.scrollWidth - 1) sizer.style.width = (parseFloat(sizer.style.width) + dx) + "px";
-    if (dy > 0 && vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 1) sizer.style.height = (parseFloat(sizer.style.height) + dy) + "px";
-    vp.scrollLeft += dx; vp.scrollTop += dy;
+    viewX -= dx; viewY -= dy; manual = true;
+    updateViewTransform();
     dragMoveTo(drag.cx, drag.cy);
   }
   drag.raf = requestAnimationFrame(dragAutoScroll);
@@ -1179,7 +1211,6 @@ function drawEdges() {
   svg.querySelectorAll("path").forEach(pa => { try { const bb = pa.getBBox(); if (bb.width || bb.height) { mn = Math.min(mn, bb.x); mx = Math.max(mx, bb.x + bb.width); my = Math.min(my, bb.y); My = Math.max(My, bb.y + bb.height); } } catch (e) {} });
   if (!isFinite(mn)) { mn = 0; mx = W; my = 0; My = H; }
   BB = { x1: mn, x2: mx, y1: my, y2: My };
-  EW = Math.ceil(mx - mn + 24);
 }
 placeAll(); syncNodeEls(); drawEdges();
 
@@ -1320,6 +1351,40 @@ try { const v = localStorage.getItem("funnel-dead5"); deadMode = v === "recent" 
 const nRows = () => DATA.big ? DATA.n : DATA.rows.length;
 const AMT_COL = "Сумма долга + ГП Остаток", ID_COL = "ID договора внутренний", DEAD_COL = "Дата смерти";
 const CESSION_COL = "Наименование цессии в КСК";
+let deathMonth = "";
+// Month/year is based on calendar dates, not on the viewer's time zone.
+const monthKey = ms => {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || Math.abs(ms) < 1e9) return "";
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 7);
+};
+const monthTitle = key => new Date(key + "-01T00:00:00Z").toLocaleDateString("ru-RU", { month: "long", year: "numeric", timeZone: "UTC" });
+function paintDeathMonths() {
+  const select = $("#deathMonth"), ci = colIdx(DEAD_COL), dates = ci < 0 ? null : NORM[ci];
+  const months = new Set();
+  if (dates) for (const ms of dates) { const key = monthKey(ms); if (key) months.add(key); }
+  // When viewing shared data, allow a month that occurs only in the previous publication too.
+  if (DATA?.shared && publishedPair?.previous?.dd) for (const day of publishedPair.previous.dd) {
+    if (day == null) continue;
+    const key = monthKey(day * 864e5); if (key) months.add(key);
+  }
+  if (!months.has(deathMonth)) deathMonth = "";
+  select.replaceChildren(new Option("Месяц смерти: все", ""), ...[...months].sort().reverse().map(key => new Option(monthTitle(key), key)));
+  select.disabled = !months.size; select.value = deathMonth;
+  select.classList.toggle("is-active", !!deathMonth);
+  select.title = months.size ? "Выберите месяц и год смерти" : "В загруженных данных нет дат смерти";
+}
+$("#deathMonth").addEventListener("change", e => {
+  deathMonth = e.currentTarget.value;
+  if (deathMonth && deadMode) {
+    deadMode = "";
+    $("#deathFilter").value = "";
+    $("#deathFilter").classList.remove("is-active");
+    try { localStorage.setItem("funnel-dead5", ""); localStorage.removeItem("funnel-recent"); } catch (e) {}
+  }
+  e.currentTarget.classList.toggle("is-active", !!deathMonth);
+  if (DATA) { recalc(); filterStatus(); }
+});
 const cessionKey = v => String(v ?? "").trim().replace(/\s+/g, " ").toLocaleLowerCase("ru");
 let cessionLabels = new Map();
 const selectedCessions = new Set();
@@ -1332,6 +1397,7 @@ function readCessions() {
   assignCessions(c < 0 ? null : DATA.rows.map(r => r[c]));
 }
 function paintCessions() {
+  paintDeathMonths();
   const menu = $("#cessionMenu");
   cessionLabels = new Map();
   if (DATA && DATA.cessions) DATA.cessions.forEach((v, i) => {
@@ -1377,6 +1443,10 @@ try { minAmt = Number(localStorage.getItem("funnel-minamt")) || 0; } catch (e) {
 function visibleRows(noDeath) {
   let all = Array.from({ length: nRows() }, (_, i) => i);
   if (selectedCessions.size && DATA.cessionKeys) all = all.filter(i => selectedCessions.has(DATA.cessionKeys[i]));
+  if (deathMonth) {
+    const ci = colIdx(DEAD_COL), dates = ci < 0 ? null : NORM[ci];
+    all = dates ? all.filter(i => monthKey(dates[i]) === deathMonth) : [];
+  }
   if (deadMode && !noDeath) {
     const ci = colIdx("Дата смерти");
     if (ci >= 0 && NORM[ci]) {
@@ -1394,10 +1464,10 @@ function visibleRows(noDeath) {
 function filterStatus() {
   if (!DATA || !RES) return;
   if (minAmt > 0 && colIdx(AMT_COL) < 0) { setStatus("В файле нет колонки «" + AMT_COL + "»", 5000); return; }
-  if (!deadMode && !(minAmt > 0) && !selectedCessions.size) { setStatus("Фильтры сняты: показаны все должники", 4000); return; }
-  const parts = []; if (deadMode) parts.push(deadMode === "recent" ? "смерть не больше 5 месяцев назад" : "смерть больше 5 месяцев назад"); if (minAmt > 0) parts.push("сумма долга от " + nf.format(minAmt) + " ₽");
+  if (!deathMonth && !deadMode && !(minAmt > 0) && !selectedCessions.size) { setStatus("Фильтры сняты: показаны все должники", 4000); return; }
+  const parts = []; if (deathMonth) parts.push("месяц смерти: " + monthTitle(deathMonth)); if (deadMode) parts.push(deadMode === "recent" ? "смерть не больше 5 месяцев назад" : "смерть больше 5 месяцев назад"); if (minAmt > 0) parts.push("сумма долга от " + nf.format(minAmt) + " ₽");
   if (selectedCessions.size) parts.push("цессий выбрано " + selectedCessions.size);
-  setStatus("Фильтры: " + parts.join(", ") + (deadMode && RES.dead ? ". Умерших показано " + nf.format(RES.dead.length) : ". Показано " + nf.format(RES.root.length) + " из " + nf.format(nRows())), 6000);
+  setStatus("Фильтры: " + parts.join(", ") + ((deadMode || deathMonth) && RES.dead ? ". Умерших показано " + nf.format(RES.dead.length) : ". Показано " + nf.format(RES.root.length) + " из " + nf.format(nRows())), 6000);
 }
 {
   const filter = $("#deathFilter");
@@ -1405,6 +1475,11 @@ function filterStatus() {
   filter.classList.toggle("is-active", !!deadMode);
   filter.addEventListener("change", () => {
     deadMode = filter.value;
+    if (deadMode && deathMonth) {
+      deathMonth = "";
+      $("#deathMonth").value = "";
+      $("#deathMonth").classList.remove("is-active");
+    }
     filter.classList.toggle("is-active", !!deadMode);
     try { localStorage.setItem("funnel-dead5", deadMode); } catch (e) {}
     if (DATA) {
@@ -2309,7 +2384,7 @@ async function downloadAll() {
 }
 function publicationSnapshot(snapshot) {
   if (selectedCessions.size && !snapshot.cessions) throw new Error("В одной из публикаций нет данных о цессиях. Для сравнения выберите все цессии.");
-  if (deadMode && !snapshot.dd) throw new Error("В одной из публикаций нет дат смерти. Для сравнения выберите все даты смерти.");
+  if ((deadMode || deathMonth) && !snapshot.dd) throw new Error("В одной из публикаций нет дат смерти. Для сравнения выберите все даты смерти.");
   if (minAmt > 0 && !snapshot.amt) throw new Error("В одной из публикаций нет суммы долга. Для сравнения сбросьте фильтр по сумме.");
   const ids = snapshot.ids.map(cleanId), unique = new Set(), duplicates = new Set();
   let blank = 0;
@@ -2323,8 +2398,9 @@ function publicationSnapshot(snapshot) {
   for (let i = 0; i < snapshot.n; i++) {
     if (selectedCessions.size && !selectedCessions.has(cessionKey(snapshot.cessions[i]))) continue;
     if (minAmt > 0 && !(typeof snapshot.amt[i] === "number" && snapshot.amt[i] >= minAmt)) continue;
-    visibleRoot[i] = 1;
     const death = snapshot.dd && snapshot.dd[i];
+    if (deathMonth && (death == null || monthKey(death * 864e5) !== deathMonth)) continue;
+    visibleRoot[i] = 1;
     if (death != null && deadMode === "recent" && death * 864e5 < threshold) continue;
     if (death != null && deadMode === "old" && death * 864e5 >= threshold) continue;
     visible[i] = 1;
@@ -2339,35 +2415,84 @@ function publicationSnapshot(snapshot) {
   }
   return { res, ids, duplicates, blank, own: snapshot.own || {} };
 }
+const COMPARISON_BRANCHES = { A1: "Замена должника", A2: "Замена взыскателя", I: "Иск к наследникам" };
+function comparisonHierarchy(snapshot) {
+  const cache = new Map(), known = new Set(Object.keys(snapshot.map));
+  const parents = id => {
+    try {
+      const sig = JSON.parse(snapshot.sig?.[id]);
+      if (typeof sig[0] === "string") return sig[0].split(";").filter(p => p !== id && known.has(p));
+    } catch (e) {}
+    return byId[id] ? parentsOf(id).filter(p => known.has(p)) : [];
+  };
+  const ancestors = id => {
+    if (cache.has(id)) return cache.get(id);
+    const found = new Set(), pending = parents(id);
+    while (pending.length) {
+      const p = pending.pop();
+      if (p === id || found.has(p)) continue;
+      found.add(p); pending.push(...parents(p));
+    }
+    cache.set(id, found); return found;
+  };
+  const name = id => snapshot.labels?.[id] || byId[id]?.t || "Блок из предыдущей публикации";
+  const bare = id => name(id).replace(/\s*\((?:[A-Za-z][A-Za-z0-9_-]*|Замена должника|Замена взыскателя|Иск к наследникам)\)\s*$/i, "");
+  const labels = new Map();
+  const computeLabel = id => {
+    const nodes = [id, ...ancestors(id)];
+    const branches = Object.keys(COMPARISON_BRANCHES).filter(b => nodes.includes(b)).map(b => COMPARISON_BRANCHES[b]);
+    if (branches.length && !COMPARISON_BRANCHES[id]) return bare(id) + " (" + branches.join(" / ") + ")";
+    if (COMPARISON_BRANCHES[id]) return bare(id);
+    const duplicate = [...known].some(other => other !== id && bare(other) === bare(id));
+    const parentNames = [...new Set(parents(id).map(bare))];
+    return bare(id) + (duplicate && parentNames.length ? " (" + parentNames.join(" / ") + ")" : "");
+  };
+  const label = id => { if (!labels.has(id)) labels.set(id, computeLabel(id)); return labels.get(id); };
+  const terminals = memberships => {
+    const memo = new Map();
+    for (const [contract, blocks] of memberships) {
+      const key = blocks.join("|");
+      if (!memo.has(key)) {
+        const superseded = new Set();
+        for (const block of blocks) for (const p of ancestors(block)) superseded.add(p);
+        memo.set(key, blocks.filter(id => !superseded.has(id)).map(label));
+      }
+      memberships.set(contract, memo.get(key));
+    }
+    return memberships;
+  };
+  return { label, terminals };
+}
 function comparePublications(previous, current) {
   const a = publicationSnapshot(previous), b = publicationSnapshot(current);
   const ignored = new Set([...a.duplicates, ...b.duplicates]);
   const membership = (snapshot, id) => new Set((snapshot.res[id] || []).map(i => snapshot.ids[i]).filter(key => key && !ignored.has(key)));
   const blocks = [];
+  const pastHierarchy = comparisonHierarchy(previous), currentHierarchy = comparisonHierarchy(current);
   const beforeById = new Map(), afterById = new Map();
   const blockIds = new Set([...Object.keys(current.map), ...Object.keys(previous.map)]);
   for (const id of blockIds) {
     if (id !== "root" && !a.own[id] && !b.own[id]) continue;
     const before = membership(a, id), after = membership(b, id);
-    const name = current.labels?.[id] || previous.labels?.[id] || byId[id]?.t || id;
-    const label = name + " (" + id + ")";
-    for (const [ids, byContract] of [[before, beforeById], [after, afterById]]) {
-      for (const id of ids) {
-        if (!byContract.has(id)) byContract.set(id, []);
-        byContract.get(id).push(label);
+    const label = Object.hasOwn(current.map, id) ? currentHierarchy.label(id) : pastHierarchy.label(id);
+    for (const [ids, byContract, snapshot] of [[before, beforeById, a], [after, afterById, b]]) {
+      if (id !== "root" && !snapshot.own[id]) continue;
+      for (const contract of ids) {
+        if (!byContract.has(contract)) byContract.set(contract, []);
+        byContract.get(contract).push(id);
       }
     }
     const added = [...after].filter(id => !before.has(id));
     const removed = [...before].filter(id => !after.has(id));
     blocks.push({ id, label, before: before.size, after: after.size, added, removed });
   }
-  return { blocks, beforeById, afterById, duplicates: [...ignored], blankBefore: a.blank, blankAfter: b.blank };
+  return { blocks, beforeById: pastHierarchy.terminals(beforeById), afterById: currentHierarchy.terminals(afterById), duplicates: [...ignored], blankBefore: a.blank, blankAfter: b.blank };
 }
 function drawComparison(before, after, result) {
   const box = $("#comparisonBody");
   const sourceLabel = source => source.file + (source.sheet ? " · «" + source.sheet + "»" : "") + " · " + fmtWhen(source.at);
   const rulesChanged = [...new Set([...Object.keys(before.map), ...Object.keys(after.map)])].some(id => before.sig?.[id] !== after.sig?.[id]);
-  const note = "Показаны две последние опубликованные версии с учётом текущих фильтров. Повторяющиеся ID исключены из обеих версий."
+  const note = "Показаны две последние опубликованные версии с учётом текущих фильтров. В деталях по ID — только последние достигнутые блоки каждой ветки, без промежуточного маршрута. Повторяющиеся ID исключены из обеих версий."
     + (rulesChanged ? " Между публикациями менялись блоки или правила отбора, это также влияет на изменения." : "");
   box.replaceChildren(
     el("p", null, "Предыдущая: " + sourceLabel(before) + " → Текущая: " + sourceLabel(after)),
@@ -2412,7 +2537,7 @@ function drawComparison(before, after, result) {
   const scroll = el("div", "table-scroll"); scroll.appendChild(table); box.appendChild(scroll);
   const exportBtn = el("button", "btn", "Скачать изменения CSV");
   exportBtn.addEventListener("click", async () => {
-    const parts = ["\uFEFF" + csvLine(["Блок", "Изменение", ID_COL, "Блоки до загрузки", "Блоки после загрузки"])];
+    const parts = ["\uFEFF" + csvLine(["Блок", "Изменение", ID_COL, "Конечные блоки до загрузки", "Конечные блоки после загрузки"])];
     for (const block of blocks) {
       for (const [kind, ids] of [["Добавился", block.added], ["Выбыл", block.removed]]) {
         const lines = ids.map(id => csvLine([block.label, kind, id, beforeById.get(id)?.join(" | ") || "", afterById.get(id)?.join(" | ") || ""]));
@@ -2904,7 +3029,7 @@ function updateFlow() {
   if (fc.hidden) body.appendChild(el("p", "hint", "Скрыты фильтром «" + (deadMode === "old" ? "Смерть > 5 мес." : "Смерть ≤ 5 мес.") + "»: " + nf.format(fc.hidden) + " умерших."));
   if (fc.multi.length) body.appendChild(el("p", "hint", "Попали сразу в несколько вложенных блоков: " + nf.format(fc.multi.length) + " — условия веток пересекаются."));
   if (fc.other.length) body.appendChild(el("p", "hint", "Не из этого блока считаются: " + fc.other.map(k => "«" + k.t + "» (" + k.id + ") — от " + basesOf(k.id).join("; ")).join(", ") + "."));
-  body.appendChild(el("p", "hint", "Причина — первое условие, которое должник не прошёл в той ветке, где продвинулся дальше всего." + (deadMode || minAmt > 0 ? " С учётом фильтров." : "")));
+  body.appendChild(el("p", "hint", "Причина — первое условие, которое должник не прошёл в той ветке, где продвинулся дальше всего." + (deathMonth || deadMode || minAmt > 0 || selectedCessions.size ? " С учётом фильтров." : "")));
   d.appendChild(body);
 }
 /* для публикации: причины по всем блокам без фильтров; строки — разности (varint), коды — Uint16 */
@@ -2974,6 +3099,7 @@ function dataBlock(id) {
   return wrap;
 }
 function updatePanelData() {
+  if (panel.hidden) return;
   try { updateFlow(); } catch (e) { console.error(e); }
   const num = $("#tileNum"); if (!num || !sel) return;
   if (!RES[sel]) RES[sel] = [];
@@ -2986,7 +3112,7 @@ function updatePanelData() {
   const nd = byId[id].p && !OWN[id];
   num.textContent = nd ? "—" : nf.format(rows);
   const pct = total ? (rows / total * 100) : 0;
-  $("#tileSub").textContent = "из " + nf.format(total) + ((deadMode || minAmt > 0 || selectedCessions.size) ? " должников (с учётом фильтров, " : " строк файла (") + pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + "%)" + (nd ? ". Для этого блока в файле нет данных. Задайте критерии в таблице правил, иначе число не считается." : "");
+  $("#tileSub").textContent = "из " + nf.format(total) + ((deathMonth || deadMode || minAmt > 0 || selectedCessions.size) ? " должников (с учётом фильтров, " : " строк файла (") + pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + "%)" + (nd ? ". Для этого блока в файле нет данных. Задайте критерии в таблице правил, иначе число не считается." : "");
   $("#dlBlock").disabled = rows === 0 || !!nd;
   const pv = $("#prev"); pv.replaceChildren();
   if (!rows) { pv.appendChild(el("p", "empty", "В блоке нет строк.")); return; }
@@ -3007,8 +3133,9 @@ function updatePanelData() {
 }
 
 function renderPanel() {
-  panel.onkeydown = null;
   stage.classList.toggle("editing", !!editing);
+  if (panel.hidden) return;
+  panel.onkeydown = null;
   if (!byId[sel]) sel = "dead";
   const n = byId[sel], c = cfg[sel], path = pathTo(sel);
   panel.replaceChildren();
@@ -3285,47 +3412,30 @@ $("#openBtn").addEventListener("click", e => {
 });
 
 let manual = false, viewX = 0, viewY = 0;
-/* Поле — холст не меньше видимой области: блок можно перетащить в любое его место.
-   recenter: схема ставится по центру по ширине и к верху (загрузка, «По ширине», смена масштаба).
-   Без recenter схема остаётся на месте, а холст при необходимости растёт: влево и вверх —
-   со сдвигом прокрутки, чтобы на экране ничего не прыгало. */
-const PADC = 12;
+/* Камера: трансформации внутри неподвижной области, без создания полос прокрутки. */
+const MIN_SCALE = .08, MAX_SCALE = 2.5, PADC = 16;
 function updateViewTransform() {
   stage.style.transform = "translate(" + viewX + "px, " + viewY + "px) scale(" + scale + ")";
 }
 function apply(s, recenter) {
-  const ns = Math.min(1.6, Math.max(0.4, s));
-  if (ns !== scale) recenter = true;
-  scale = ns;
-  const k = scale, vw = Math.max(0, vp.clientWidth - 24) / k, vh = Math.max(0, vp.clientHeight - 24) / k;
-  const cw = BB.x2 - BB.x1, ch = BB.y2 - BB.y1;
-  let dx = 0, dy = 0;
-  if (recenter) {
-    OX = Math.round(Math.max(PADC, (vw - cw) / 2) - BB.x1);
-    OY = Math.round(PADC - BB.y1);
-  } else {
-    if (BB.x1 + OX < PADC) { dx = Math.ceil(PADC - BB.x1 - OX); OX += dx; }
-    if (BB.y1 + OY < PADC) { dy = Math.ceil(PADC - BB.y1 - OY); OY += dy; }
-  }
-  const CW = Math.max(vw, BB.x2 + OX + PADC, (parseFloat(sizer.style.width) || 0) / k * (recenter ? 0 : 1) + dx);
-  const CH = Math.max(vh, BB.y2 + OY + PADC, (parseFloat(sizer.style.height) || 0) / k * (recenter ? 0 : 1) + dy);
-  updateViewTransform();
-  sizer.style.width = Math.ceil(CW * k) + "px"; sizer.style.height = Math.ceil(CH * k) + "px";
+  scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
   stage.style.width = W + "px"; stage.style.height = H + "px";
-  stage.style.left = OX * k + "px"; stage.style.top = OY * k + "px";
-  if (dx) vp.scrollLeft += dx * k;
-  if (dy) vp.scrollTop += dy * k;
+  stage.style.left = "0px"; stage.style.top = "0px";
+  if (recenter) {
+    viewX = (vp.clientWidth - (BB.x2 - BB.x1) * scale) / 2 - BB.x1 * scale;
+    viewY = (vp.clientHeight - (BB.y2 - BB.y1) * scale) / 2 - BB.y1 * scale;
+  }
+  updateViewTransform();
 }
-const fitScale = () => Math.max(0.55, Math.min(1, (vp.clientWidth - 24) / EW));
-function fit() {
-  manual = false; viewX = 0; viewY = 0;
-  apply(fitScale(), true); vp.scrollLeft = 0; vp.scrollTop = 0;
-}
+const fitScale = () => Math.min(1, Math.max(MIN_SCALE, Math.min((vp.clientWidth - PADC * 2) / Math.max(1, BB.x2 - BB.x1), (vp.clientHeight - PADC * 2) / Math.max(1, BB.y2 - BB.y1))));
+function fit() { manual = false; apply(fitScale(), true); }
 function zoomAt(next, clientX, clientY) {
+  const ns = Math.min(MAX_SCALE, Math.max(MIN_SCALE, next));
+  if (ns === scale) return;
   const before = stage.getBoundingClientRect();
   const x = (clientX - before.left) / scale, y = (clientY - before.top) / scale;
   manual = true;
-  apply(next, true);
+  apply(ns, false);
   const after = stage.getBoundingClientRect();
   viewX += clientX - after.left - x * scale;
   viewY += clientY - after.top - y * scale;
@@ -3342,7 +3452,7 @@ vp.addEventListener("wheel", e => {
   e.preventDefault();
   if (drag?.on || pan?.moved) return;
   const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? vp.clientHeight : 1);
-  const next = Math.min(1.6, Math.max(.4, scale * Math.exp(-delta * .002)));
+  const next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale * Math.exp(-delta * .002)));
   if (next !== scale) zoomAt(next, e.clientX, e.clientY);
 }, { passive: false });
 let pan = null, skipPanClick = false;
@@ -3381,7 +3491,18 @@ window.addEventListener("blur", () => endPan());
 vp.addEventListener("click", e => {
   if (skipPanClick && e.detail) { e.stopImmediatePropagation(); e.preventDefault(); skipPanClick = false; }
 }, true);
-addEventListener("resize", () => { if (!manual) fit(); });
+function setPanelOpen(on) {
+  panel.hidden = !on;
+  $(".main").classList.toggle("panel-hidden", !on);
+  const button = $("#panelBtn");
+  button.setAttribute("aria-expanded", String(on));
+  button.textContent = on ? "Скрыть подробности" : "Подробности";
+  if (on && sel) renderPanel();
+  if (!manual) fit();
+}
+$("#panelBtn").addEventListener("click", () => setPanelOpen(panel.hidden));
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => { if (!manual) fit(); }).observe(vp);
+else addEventListener("resize", () => { if (!manual) fit(); });
 
 $("#authBtn").addEventListener("click", () => {
   if (TOKEN) { TOKEN = null; editing = false; updateAuthBtn(); renderPanel(); setStatus("Вы вышли из режима правки", 2500); }
