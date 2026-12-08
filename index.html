@@ -302,6 +302,13 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
 .node .delta { position: absolute; top: -11px; right: 6px; padding: 1px 5px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--accent); font-size: 11px; font-weight: 700; }
 #comparison .table-scroll { overflow: auto; flex: 1; min-height: 0; margin: 8px 0 12px; isolation: isolate; }
 #comparison thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); box-shadow: 0 1px 0 var(--line); }
+/* Режим просмотра веток: затемнение только визуальное, без изменения выборок. */
+#branchFocus { font: inherit; font-size: 12px; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 5px 8px; max-width: min(230px, 100%); cursor: pointer; }
+#branchFocus.is-active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+#stage .node.branch-muted { opacity: .16; }
+#stage .node.branch-muted:hover, #stage .node.branch-muted:focus-visible { opacity: .65; }
+#edges path.branch-muted { opacity: .12; }
+@media (prefers-reduced-motion: no-preference) { #edges path { transition: opacity .16s; } }
 /* Компактное рабочее пространство: холст не участвует в расчёте размеров страницы. */
 html, body { height: 100%; margin: 0; overflow: hidden; }
 body { padding: 6px 8px; }
@@ -348,6 +355,9 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
     <div class="tools">
       <button class="btn" id="authBtn" hidden>Войти для правки</button>
       <button class="btn" id="codesBtn" aria-pressed="true" title="Показывать коды блоков на схеме">Коды блоков</button>
+      <select id="branchFocus" aria-label="Ветка схемы" title="Выделить направление на схеме, не изменяя расчёты и реестры">
+        <option value="">Ветка: все</option>
+      </select>
       <button class="btn" id="panelBtn" type="button" aria-controls="panel" aria-expanded="false">Подробности</button>
       <button class="btn" id="openBtn" aria-pressed="false">Открытые вопросы</button>
       <div class="zoom" role="group" aria-label="Масштаб схемы">
@@ -632,6 +642,8 @@ const linkedFrom = id => N.filter(n => !parentsOf(n.id).includes(id) && linksOf(
 const pathTo = id => { const r = []; for (let n = byId[id]; n; n = byId[n.p]) r.unshift(n); return r; };
 const $ = s => document.querySelector(s);
 const stage = $("#stage"), svg = $("#edges"), panel = $("#panel"), vp = $("#viewport"), sizer = $("#sizer");
+let branchFocus = "";
+const BRANCH_VIEW_NAMES = { A2: "Замена взыскателя", A1: "Замена должника", I: "Иск к наследникам" };
 const NS = "http://www.w3.org/2000/svg";
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const nf = new Intl.NumberFormat("ru-RU");
@@ -992,7 +1004,7 @@ function placeNodeEls() {
 }
 function relayout(keepView) {
   if (keepView === undefined) keepView = !!editing;      /* в режиме правки схема не прыгает к центру */
-  placeAll(); syncNodeEls(); drawEdges();
+  placeAll(); syncNodeEls(); refreshBranchOptions(); drawEdges();
   if (typeof refreshResetDel === "function") refreshResetDel();
   stage.style.width = W + "px"; stage.style.height = H + "px";
   if (keepView) apply(scale, false);                  /* масштаб не трогаем: вернуть всё в экран — кнопка «Вся схема» */
@@ -1194,6 +1206,66 @@ function retD(a, b) {
   });
   return toD(pickPath(c, rs));
 }
+// Ветка определяется по фактической структуре, включая новые и многородительские блоки.
+function branchViewMask(root, nodes, parentIds, returnsFrom, branchRoots) {
+  const members = new Set([root]), ancestors = new Set(), shared = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const n of nodes) {
+      if (!members.has(n.id) && parentIds(n.id).some(id => members.has(id))) {
+        members.add(n.id); changed = true;
+      }
+    }
+  }
+  const pending = parentIds(root).slice();
+  while (pending.length) {
+    const id = pending.pop();
+    if (ancestors.has(id) || members.has(id)) continue;
+    ancestors.add(id); pending.push(...parentIds(id));
+  }
+  // Общий пунктирный конечный блок («Долго в суде» и аналоги) остаётся видимым
+  // для своих направлений; пунктирный переход в чужую ветку не раскрывает её.
+  for (const n of nodes) {
+    if (members.has(n.id) || ancestors.has(n.id) || branchRoots.has(n.id)) continue;
+    const incoming = returnsFrom(n.id);
+    if (incoming.some(id => members.has(id)) && incoming.some(id => !members.has(id))) shared.add(n.id);
+  }
+  const visible = new Set([...members, ...ancestors, ...shared]);
+  return { members, ancestors, shared, visible };
+}
+function branchViewOptions() {
+  const options = Object.entries(BRANCH_VIEW_NAMES).filter(([id]) => byId[id]);
+  // Дополнительные самостоятельные ветки под «Умершие» (например, надпись нотариуса).
+  for (const n of N) {
+    if (n.p === "dead" && n.id !== "A" && n.id !== "B" && !Object.hasOwn(BRANCH_VIEW_NAMES, n.id)) options.push([n.id, n.t]);
+  }
+  return options;
+}
+function refreshBranchOptions() {
+  const select = $("#branchFocus"), options = branchViewOptions();
+  if (branchFocus && !options.some(([id]) => id === branchFocus)) branchFocus = "";
+  const signature = JSON.stringify(options);
+  if (select.dataset.options !== signature) {
+    select.replaceChildren(new Option("Ветка: все", ""), ...options.map(([id, label]) => new Option(label, id)));
+    select.dataset.options = signature;
+  }
+  select.value = branchFocus;
+  select.classList.toggle("is-active", !!branchFocus);
+}
+function paintBranchFocus() {
+  const mask = branchFocus && byId[branchFocus]
+    ? branchViewMask(branchFocus, N, parentsOf, retsOf, new Set(branchViewOptions().map(([id]) => id)))
+    : null;
+  for (const [id, node] of Object.entries(nodeEls)) node.classList.toggle("branch-muted", !!mask && !mask.visible.has(id));
+  for (const [key, edge] of Object.entries(edgeEls)) {
+    const extra = key.includes(">");
+    const [from, to] = extra ? key.slice(2).split(">") : [byId[key]?.p, key];
+    const visible = !mask || (mask.visible.has(from) && mask.visible.has(to)
+      && (!mask.shared.has(to) || mask.members.has(from)));
+    edge.classList.toggle("branch-muted", !visible);
+  }
+}
 function drawEdges() {
   Object.values(edgeEls).forEach(p => p.remove());
   Object.keys(edgeEls).forEach(k => delete edgeEls[k]);
@@ -1211,6 +1283,7 @@ function drawEdges() {
   svg.querySelectorAll("path").forEach(pa => { try { const bb = pa.getBBox(); if (bb.width || bb.height) { mn = Math.min(mn, bb.x); mx = Math.max(mx, bb.x + bb.width); my = Math.min(my, bb.y); My = Math.max(My, bb.y + bb.height); } } catch (e) {} });
   if (!isFinite(mn)) { mn = 0; mx = W; my = 0; My = H; }
   BB = { x1: mn, x2: mx, y1: my, y2: My };
+  paintBranchFocus();
 }
 placeAll(); syncNodeEls(); drawEdges();
 
@@ -3509,6 +3582,12 @@ $("#authBtn").addEventListener("click", () => {
   else showAuth();
 });
 /* ---------- start ---------- */
+refreshBranchOptions();
+$("#branchFocus").addEventListener("change", e => {
+  branchFocus = e.currentTarget.value;
+  refreshBranchOptions();
+  paintBranchFocus();
+});
 N.forEach(n => refreshNode(n.id)); refreshStats(); fit(); select("dead");
 (async () => {
   try { DB = (await window.claude?.use("db")) || null; } catch (e) { DB = null; }
