@@ -308,10 +308,6 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
 #comparison .table-scroll { overflow: auto; flex: 1; min-height: 0; margin: 8px 0 12px; isolation: isolate; }
 #comparison thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); box-shadow: 0 1px 0 var(--line); }
 /* Режим просмотра веток: затемнение только визуальное, без изменения выборок. */
-#branchControl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 12px; font-weight: 600; white-space: nowrap; }
-#branchControl > span { flex-shrink: 0; }
-#branchFocus { font: inherit; font-size: 12px; font-weight: 400; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; min-width: 0; max-width: min(230px, 58vw); cursor: pointer; }
-#branchFocus.is-active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
 #stage .node.branch-muted { opacity: .16; }
 #stage .node.branch-muted:hover, #stage .node.branch-muted:focus-visible { opacity: .65; }
 #edges path.branch-muted { opacity: .12; }
@@ -374,12 +370,6 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 
   <div class="databar" id="databar">
     <button class="btn" id="barBtn" type="button" aria-expanded="true" title="Показать или скрыть остальные действия">Свернуть ▴</button>
-    <label id="branchControl" for="branchFocus">
-      <span>Ветка схемы</span>
-      <select id="branchFocus" aria-label="Ветка схемы" title="Выделить направление на схеме, не изменяя расчёты и реестры">
-        <option value="">Все ветки</option>
-      </select>
-    </label>
     <label class="btn primary" for="file" style="cursor:pointer">Загрузить Excel</label>
     <input type="file" id="file" accept=".xlsx,.xlsm,.xls,.csv" hidden>
     <label class="btn more" for="rulesFile" data-edit-only style="cursor:pointer" title="Таблица с критериями отбора по блокам">Загрузить таблицу правил</label>
@@ -655,8 +645,7 @@ const linkedFrom = id => N.filter(n => !parentsOf(n.id).includes(id) && linksOf(
 const pathTo = id => { const r = []; for (let n = byId[id]; n; n = byId[n.p]) r.unshift(n); return r; };
 const $ = s => document.querySelector(s);
 const stage = $("#stage"), svg = $("#edges"), panel = $("#panel"), vp = $("#viewport"), sizer = $("#sizer");
-let branchFocus = "";
-const BRANCH_VIEW_NAMES = { A2: "Замена взыскателя", A1: "Замена должника", I: "Иск к наследникам" };
+let branchFocus = "", branchClick = "";
 const NS = "http://www.w3.org/2000/svg";
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
 const nf = new Intl.NumberFormat("ru-RU");
@@ -1003,7 +992,7 @@ function mkNode(n) {
   const b = el("button", "node t-" + n.k);
   b.appendChild(el("span", "node-name", n.t));
   b.type = "button"; b.dataset.id = n.id;
-  b.addEventListener("click", () => { if (b.dataset.drag === "1") { b.dataset.drag = ""; return; } select(n.id); });
+  b.addEventListener("click", () => { if (b.dataset.drag === "1") { b.dataset.drag = ""; return; } focusBranchFromNode(n.id); select(n.id); });
   b.addEventListener("pointerdown", e => startDrag(e, n, b));
   stage.appendChild(b); nodeEls[n.id] = b; return b;
 }
@@ -1017,7 +1006,7 @@ function placeNodeEls() {
 }
 function relayout(keepView) {
   if (keepView === undefined) keepView = !!editing;      /* в режиме правки схема не прыгает к центру */
-  placeAll(); syncNodeEls(); refreshBranchOptions(); drawEdges();
+  placeAll(); syncNodeEls(); drawEdges();
   if (typeof refreshResetDel === "function") refreshResetDel();
   stage.style.width = W + "px"; stage.style.height = H + "px";
   if (keepView) apply(scale, false);                  /* масштаб не трогаем: вернуть всё в экран — кнопка «Вся схема» */
@@ -1247,28 +1236,46 @@ function branchViewMask(root, nodes, parentIds, returnsFrom, branchRoots) {
   const visible = new Set([...members, ...ancestors, ...shared]);
   return { members, ancestors, shared, visible };
 }
-function branchViewOptions() {
-  const options = Object.entries(BRANCH_VIEW_NAMES).filter(([id]) => byId[id]);
+function branchViewRoots() {
+  const roots = new Set(["A2", "A1", "I"].filter(id => byId[id]));
   // Дополнительные самостоятельные ветки под «Умершие» (например, надпись нотариуса).
-  for (const n of N) {
-    if (n.p === "dead" && n.id !== "A" && n.id !== "B" && !Object.hasOwn(BRANCH_VIEW_NAMES, n.id)) options.push([n.id, n.t]);
-  }
-  return options;
+  for (const n of N) if (n.p === "dead" && n.id !== "A" && n.id !== "B") roots.add(n.id);
+  return roots;
 }
-function refreshBranchOptions() {
-  const select = $("#branchFocus"), options = branchViewOptions();
-  if (branchFocus && !options.some(([id]) => id === branchFocus)) branchFocus = "";
-  const signature = JSON.stringify(options);
-  if (select.dataset.options !== signature) {
-    select.replaceChildren(new Option("Все ветки", ""), ...options.map(([id, label]) => new Option(label, id)));
-    select.dataset.options = signature;
+// При клике на этап находим направление по фактическим родителям, а не по названию.
+// Для общего конечного блока сохраняем уже выбранную ветку, если он входит в неё.
+function branchForNode(id, active, nodes, parentIds, returnsFrom, roots) {
+  if (id === "root" || id === "dead" || !nodes.some(n => n.id === id)) return "";
+  if (roots.has(id)) return id;
+  if (active && roots.has(active)) {
+    const mask = branchViewMask(active, nodes, parentIds, returnsFrom, roots);
+    if (mask.members.has(id) || mask.shared.has(id)) return active;
   }
-  select.value = branchFocus;
-  select.classList.toggle("is-active", !!branchFocus);
+  const queue = [id], visited = new Set();
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i];
+    if (visited.has(current)) continue;
+    visited.add(current);
+    if (roots.has(current)) return current;
+    queue.push(...parentIds(current));
+  }
+  // Для сегментов и блоков вне основных направлений выделяем их собственную ветку.
+  return id;
+}
+function resetBranchFocus() {
+  branchFocus = ""; branchClick = "";
+  paintBranchFocus();
+}
+function focusBranchFromNode(id) {
+  if (branchFocus && branchClick === id) { resetBranchFocus(); return; }
+  branchFocus = branchForNode(id, branchFocus, N, parentsOf, retsOf, branchViewRoots());
+  branchClick = branchFocus ? id : "";
+  paintBranchFocus();
 }
 function paintBranchFocus() {
-  const mask = branchFocus && byId[branchFocus]
-    ? branchViewMask(branchFocus, N, parentsOf, retsOf, new Set(branchViewOptions().map(([id]) => id)))
+  if (branchFocus && !byId[branchFocus]) { branchFocus = ""; branchClick = ""; }
+  const mask = branchFocus
+    ? branchViewMask(branchFocus, N, parentsOf, retsOf, branchViewRoots())
     : null;
   for (const [id, node] of Object.entries(nodeEls)) node.classList.toggle("branch-muted", !!mask && !mask.visible.has(id));
   for (const [key, edge] of Object.entries(edgeEls)) {
@@ -2062,7 +2069,7 @@ function showAddBlock() {
     try {
       relayout();
       // Снимаем только визуальный фокус, если новый блок создан за пределами выбранной ветки.
-      if (nodeEls[code]?.classList.contains("branch-muted")) { branchFocus = ""; refreshBranchOptions(); paintBranchFocus(); }
+      if (nodeEls[code]?.classList.contains("branch-muted")) resetBranchFocus();
       // Открываем редактор нового блока, даже если подробности были скрыты.
       if (DATA) recalc();
       select(code);
@@ -3566,7 +3573,7 @@ function zoomCenter(delta) {
 }
 $("#zIn").addEventListener("click", () => zoomCenter(0.1));
 $("#zOut").addEventListener("click", () => zoomCenter(-0.1));
-$("#zFit").addEventListener("click", fit);
+$("#zFit").addEventListener("click", () => { resetBranchFocus(); fit(); });
 vp.addEventListener("wheel", e => {
   e.preventDefault();
   if (drag?.on || pan?.moved) return;
@@ -3610,6 +3617,8 @@ window.addEventListener("blur", () => endPan());
 vp.addEventListener("click", e => {
   if (skipPanClick && e.detail) { e.stopImmediatePropagation(); e.preventDefault(); skipPanClick = false; }
 }, true);
+// Обычный клик по фону сбрасывает фокус; перетаскивание камеры перехватывается выше.
+vp.addEventListener("click", e => { if (!e.target.closest(".node")) resetBranchFocus(); });
 function setPanelOpen(on) {
   panel.hidden = !on;
   $(".main").classList.toggle("panel-hidden", !on);
@@ -3628,12 +3637,6 @@ $("#authBtn").addEventListener("click", () => {
   else showAuth();
 });
 /* ---------- start ---------- */
-refreshBranchOptions();
-$("#branchFocus").addEventListener("change", e => {
-  branchFocus = e.currentTarget.value;
-  refreshBranchOptions();
-  paintBranchFocus();
-});
 N.forEach(n => refreshNode(n.id)); refreshStats(); fit(); select("dead");
 (async () => {
   try { DB = (await window.claude?.use("db")) || null; } catch (e) { DB = null; }
