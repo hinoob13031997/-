@@ -308,7 +308,9 @@ dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-conte
 #comparison .table-scroll { overflow: auto; flex: 1; min-height: 0; margin: 8px 0 12px; isolation: isolate; }
 #comparison thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); box-shadow: 0 1px 0 var(--line); }
 /* Режим просмотра веток: затемнение только визуальное, без изменения выборок. */
-#branchFocus { font: inherit; font-size: 12px; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 5px 8px; max-width: min(230px, 100%); cursor: pointer; }
+#branchControl { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-size: 12px; font-weight: 600; white-space: nowrap; }
+#branchControl > span { flex-shrink: 0; }
+#branchFocus { font: inherit; font-size: 12px; font-weight: 400; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; min-width: 0; max-width: min(230px, 58vw); cursor: pointer; }
 #branchFocus.is-active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
 #stage .node.branch-muted { opacity: .16; }
 #stage .node.branch-muted:hover, #stage .node.branch-muted:focus-visible { opacity: .65; }
@@ -360,9 +362,6 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
     <div class="tools">
       <button class="btn" id="authBtn" hidden>Войти для правки</button>
       <button class="btn" id="codesBtn" aria-pressed="true" title="Показывать коды блоков на схеме">Коды блоков</button>
-      <select id="branchFocus" aria-label="Ветка схемы" title="Выделить направление на схеме, не изменяя расчёты и реестры">
-        <option value="">Ветка: все</option>
-      </select>
       <button class="btn" id="panelBtn" type="button" aria-controls="panel" aria-expanded="false">Подробности</button>
       <button class="btn" id="openBtn" aria-pressed="false">Открытые вопросы</button>
       <div class="zoom" role="group" aria-label="Масштаб схемы">
@@ -375,6 +374,12 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 
   <div class="databar" id="databar">
     <button class="btn" id="barBtn" type="button" aria-expanded="true" title="Показать или скрыть остальные действия">Свернуть ▴</button>
+    <label id="branchControl" for="branchFocus">
+      <span>Ветка схемы</span>
+      <select id="branchFocus" aria-label="Ветка схемы" title="Выделить направление на схеме, не изменяя расчёты и реестры">
+        <option value="">Все ветки</option>
+      </select>
+    </label>
     <label class="btn primary" for="file" style="cursor:pointer">Загрузить Excel</label>
     <input type="file" id="file" accept=".xlsx,.xlsm,.xls,.csv" hidden>
     <label class="btn more" for="rulesFile" data-edit-only style="cursor:pointer" title="Таблица с критериями отбора по блокам">Загрузить таблицу правил</label>
@@ -1255,7 +1260,7 @@ function refreshBranchOptions() {
   if (branchFocus && !options.some(([id]) => id === branchFocus)) branchFocus = "";
   const signature = JSON.stringify(options);
   if (select.dataset.options !== signature) {
-    select.replaceChildren(new Option("Ветка: все", ""), ...options.map(([id, label]) => new Option(label, id)));
+    select.replaceChildren(new Option("Все ветки", ""), ...options.map(([id, label]) => new Option(label, id)));
     select.dataset.options = signature;
   }
   select.value = branchFocus;
