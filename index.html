@@ -339,7 +339,9 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 .board { min-height: 0; min-width: 0; position: relative; border-radius: 10px; overflow: clip; }
 #viewport { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; overflow: clip; }
 #sizer, #sizer:has(.dragging) { width: 100%; height: 100%; overflow: visible; }
-#panel { position: static; min-height: 0; max-height: 100%; overflow: auto; padding: 12px; border-radius: 10px; gap: 10px; }
+#panel { position: static; min-height: 0; max-height: 100%; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto; padding: 12px; border-radius: 10px; gap: 10px; }
+#panel > * { flex-shrink: 0; }
+#panel .prev, #panel .fl-r { overflow-anchor: none; overscroll-behavior: contain; }
 #panel[hidden] { display: none !important; }
 #panelBtn[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 @media (max-width: 760px) {
@@ -2031,6 +2033,7 @@ async function runIdCheck(list, box) {
   }
 }
 function showIdCheck() {
+  panelRenderedId = null;
   editing = false;
   setPanelOpen(true);
   panel.replaceChildren();
@@ -3034,7 +3037,16 @@ function applyShared(j) {
   recalc();
   sharedInfo();
   $("#allBtn").disabled = false; $("#idsBtn").disabled = false;
-  if (sel) select(sel);
+  if (sel) {
+    if (editing && !panel.hidden && panelRenderedId === sel && panelRenderedEditing) {
+      // Не уничтожаем активное поле ввода при фоновой публикации.
+      keepPanelScroll(() => {
+        if (!$("#flow")) panel.appendChild(flowSection());
+        if (!$("#tile")) panel.appendChild(dataBlock(sel));
+        updatePanelData();
+      });
+    } else select(sel);
+  }
 }
 function sharedInfo() {
   if (!DATA || !DATA.shared) return;
@@ -3283,6 +3295,18 @@ function unpackWhy(w) {
 }
 /* ---------- panel ---------- */
 let sel = null;
+let panelRenderedId = null, panelRenderedEditing = false;
+// Обновления счётчиков и таблиц не должны менять положение редактора.
+function keepPanelScroll(fn) {
+  const top = panel.scrollTop, left = panel.scrollLeft;
+  try { return fn(); }
+  finally {
+    if (!panel.hidden) {
+      panel.scrollTop = top;
+      panel.scrollLeft = left;
+    }
+  }
+}
 function select(id) {
   sel = id;
   const ids = new Set(pathTo(id).map(n => n.id));
@@ -3359,6 +3383,9 @@ function getRegistryPreview(source, id, indices) {
   return registryPreview;
 }
 function renderRegistryPreview(pv, actions, source, id, indices) {
+  return keepPanelScroll(() => renderRegistryPreviewContent(pv, actions, source, id, indices));
+}
+function renderRegistryPreviewContent(pv, actions, source, id, indices) {
   const job = getRegistryPreview(source, id, indices);
   // Recalc с прежними строками не перерисовывает таблицу, не сбрасывает прокрутку и не повторяет чтение.
   const state = job.rows ? "full" : job.busy ? "busy" : job.error ? "error:" + job.error : "ids";
@@ -3395,6 +3422,9 @@ function renderRegistryPreview(pv, actions, source, id, indices) {
   if (job.error) actions.appendChild(el("p", "warn-note", "Не удалось прочитать полные строки: " + job.error));
 }
 function updatePanelData() {
+  return keepPanelScroll(updatePanelDataContent);
+}
+function updatePanelDataContent() {
   if (panel.hidden || !DATA || !RES || !sel || !byId[sel]) return;
   const num = $("#tileNum"), pv = $("#prev"), actions = $("#previewActions");
   if (!num || !pv || !actions) return;
@@ -3421,7 +3451,12 @@ function schedulePanelFlow() {
   if (!target) return;
   panelFlowTimer = setTimeout(() => {
     if (panel.hidden || $("#flow") !== target || DATA !== source || sel !== selected || RES !== results) return;
-    try { updateFlow(); } catch (error) { console.error("Переходы по блокам", error); }
+    // Не перестраиваем раскрытый раздел при неизменных данных: это сбрасывает фокус и прокрутку.
+    if (target._flowSource === source && target._flowResults === results && target._flowId === selected && target._flowOpen === target.open) return;
+    try {
+      keepPanelScroll(updateFlow);
+      target._flowSource = source; target._flowResults = results; target._flowId = selected; target._flowOpen = target.open;
+    } catch (error) { console.error("Переходы по блокам", error); }
   }, 0);
 }
 
@@ -3432,6 +3467,9 @@ function renderPanel() {
   if (!byId[sel]) sel = "dead";
   if (registryPreview && (registryPreview.source !== DATA || registryPreview.id !== sel || !RES)) stopRegistryPreview();
   const n = byId[sel], c = cfg[sel], path = pathTo(sel);
+  const sameView = panelRenderedId === sel && panelRenderedEditing === !!editing;
+  const top = sameView ? panel.scrollTop : 0, left = sameView ? panel.scrollLeft : 0;
+  panelRenderedId = sel; panelRenderedEditing = !!editing;
   panel.replaceChildren();
   const crumbs = el("nav", "crumbs"); crumbs.setAttribute("aria-label", "Путь по воронке");
   path.slice(0, -1).forEach(p => {
@@ -3448,6 +3486,8 @@ function renderPanel() {
   if (DATA && RES) panel.appendChild(flowSection());
   if (DATA && RES) panel.appendChild(dataBlock(sel));
   if (DATA && RES) updatePanelData();
+  // Смена блока или вход в редактор — начало панели, повторная отрисовка — прежняя позиция.
+  panel.scrollTop = top; panel.scrollLeft = left;
 }
 
 function renderView(n, c, path) {
@@ -3583,7 +3623,7 @@ function renderEditor(n, c) {
     ps.addEventListener("change", () => {
       const err = setParent(n.id, ps.value);
       if (err) { setStatus("Родитель не изменён: " + err, 6000); ps.value = n.p; return; }
-      relayout(true); recalc(); changed(); renderPanel(); select(sel);
+      relayout(true); recalc(); changed(); select(sel);
       setStatus("Родитель изменён на «" + byId[n.p].t + "» (" + n.p + ")" + (c.from && byId[c.from] && c.from !== n.p ? ". Должники по-прежнему отбираются из «Брать из блока» = " + c.from : ""), 7000);
     });
     pbox.appendChild(ps);
@@ -3591,7 +3631,7 @@ function renderEditor(n, c) {
     psOf(n.id).forEach(x => {
       const line = el("div", "line"); line.style.marginBottom = "6px";
       line.appendChild(el("span", null, "+ " + byId[x].t + " (" + x + ")"));
-      line.appendChild(mini("Убрать", () => { c.ps = psOf(n.id).filter(y => y !== x); dirty.add(n.id); relayout(true); recalc(); changed(); renderPanel(); select(sel); }, "danger"));
+      line.appendChild(mini("Убрать", () => { c.ps = psOf(n.id).filter(y => y !== x); dirty.add(n.id); relayout(true); recalc(); changed(); select(sel); }, "danger"));
       xbox.appendChild(line);
     });
     const xopts = N.filter(x => !parentsOf(n.id).includes(x.id) && !parentError(n.id, x.id)).map(x => [x.id, x.t + " (" + x.id + ")"]);
@@ -3600,7 +3640,7 @@ function renderEditor(n, c) {
       if (!xadd.value) return;
       const err = setParents(n.id, parentsOf(n.id).concat(xadd.value));
       if (err) { setStatus("Родитель не добавлен: " + err, 6000); xadd.value = ""; return; }
-      relayout(true); recalc(); changed(); renderPanel(); select(sel);
+      relayout(true); recalc(); changed(); select(sel);
       setStatus("Добавлен родитель «" + byId[xadd.value].t + "»" + (fromOf(n.id).length ? ". Но сейчас должники берутся из «Брать из блока» = " + fromOf(n.id).join("; ") + ", поэтому на подсчёт это не влияет" : ": блок отбирает должников из всех родителей вместе"), 8000);
     });
     xbox.appendChild(xadd); pbox.appendChild(xbox);
