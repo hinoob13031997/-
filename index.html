@@ -347,7 +347,7 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 #sizer, #sizer:has(.dragging) { width: 100%; height: 100%; overflow: visible; }
 #panel { position: static; height: 100%; min-height: 0; max-height: 100%; min-width: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto; padding: 12px; border-radius: 10px; gap: 10px; }
 #panel > * { flex-shrink: 0; min-width: 0; }
-#panel .prev, #panel .fl-r { overflow-anchor: none; overscroll-behavior: contain; }
+#panel .prev, #panel .fl-r { overflow-anchor: none; overscroll-behavior: contain; scrollbar-gutter: stable; }
 #panel[hidden] { display: none !important; }
 #panelBtn[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 @media (max-width: 760px) {
@@ -3324,13 +3324,17 @@ panel.addEventListener("pointerdown", e => { if (e.button === 0 || e.pointerType
 function releasePanelPointer(e) { if (e == null || panelPointer === e.pointerId) panelPointer = null; }
 window.addEventListener("pointerup", releasePanelPointer, true);
 window.addEventListener("pointercancel", releasePanelPointer, true);
+window.addEventListener("pointermove", e => { if (panelPointer === e.pointerId && e.pointerType === "mouse" && e.buttons === 0) releasePanelPointer(e); }, true);
 window.addEventListener("mouseup", () => releasePanelPointer(null), true);
 window.addEventListener("blur", () => releasePanelPointer(null));
 document.addEventListener("visibilitychange", () => { if (document.hidden) releasePanelPointer(null); });
 panel.addEventListener("wheel", markPanelMotion, { passive: true, capture: true });
 panel.addEventListener("scroll", markPanelMotion, { passive: true, capture: true });
 function retryPanelSync(key, fn) {
-  if (panelSyncTimers.has(key)) return;
+  if (panelSyncTimers.has(key)) {
+    if (key !== "preview") return;
+    clearTimeout(panelSyncTimers.get(key));
+  }
   const attempt = () => {
     panelSyncTimers.delete(key);
     if (document.hidden) return;
@@ -3341,6 +3345,9 @@ function retryPanelSync(key, fn) {
 }
 function restorePanelScroll(top, left) {
   if (panel.hidden || panelInteractionActive()) return;
+  const maxTop = Math.max(0, panel.scrollHeight - panel.clientHeight);
+  const maxLeft = Math.max(0, panel.scrollWidth - panel.clientWidth);
+  top = Math.min(top, maxTop); left = Math.min(left, maxLeft);
   if (panel.scrollTop !== top) panel.scrollTop = top;
   if (panel.scrollLeft !== left) panel.scrollLeft = left;
 }
@@ -3431,7 +3438,14 @@ function getRegistryPreview(source, id, indices) {
   return registryPreview;
 }
 function renderRegistryPreview(pv, actions, source, id, indices) {
-  return keepPanelScroll(() => renderRegistryPreviewContent(pv, actions, source, id, indices));
+  const top = pv.scrollTop, left = pv.scrollLeft;
+  return keepPanelScroll(() => {
+    renderRegistryPreviewContent(pv, actions, source, id, indices);
+    if (!panelInteractionActive()) {
+      if (pv.scrollTop !== top) pv.scrollTop = top;
+      if (pv.scrollLeft !== left) pv.scrollLeft = left;
+    }
+  });
 }
 function renderRegistryPreviewContent(pv, actions, source, id, indices) {
   const job = getRegistryPreview(source, id, indices);
@@ -3461,8 +3475,12 @@ function renderRegistryPreviewContent(pv, actions, source, id, indices) {
     finally {
       job.busy = false;
       if (registryPreview === job && !panel.hidden && DATA === source && sel === id) {
-        const current = $("#prev"), controls = $("#previewActions");
-        if (current && controls && RES?.[id]) renderRegistryPreview(current, controls, source, id, RES[id]);
+        const finishPreview = () => {
+          if (registryPreview !== job || panel.hidden || DATA !== source || sel !== id || !RES?.[id]) return;
+          const current = $("#prev"), controls = $("#previewActions");
+          if (current && controls) renderRegistryPreview(current, controls, source, id, RES[id]);
+        };
+        if (panelInteractionActive()) retryPanelSync("preview", finishPreview); else finishPreview();
       }
     }
   });
