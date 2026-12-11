@@ -1,6 +1,6 @@
 {
  "v": 2,
- "updated": "2026-12-09T08:53:54.776Z",
+ "updated": "2026-12-11T11:20:38.811Z",
  "cfg": {
   "root": {
    "c": [],
@@ -1739,6 +1739,23 @@
    "color": "green",
    "titleWeight": ""
   },
+  "U18": {
+   "c": [],
+   "q": [],
+   "n": "",
+   "l": "",
+   "from": "",
+   "sub": [],
+   "name": "",
+   "pos": null,
+   "txt": [],
+   "uname": "",
+   "links": [],
+   "rets": null,
+   "ps": [],
+   "color": "green",
+   "titleWeight": ""
+  },
   "__nodes": [
    {
     "id": "C",
@@ -1879,9 +1896,16 @@
     "t": "Замена должника через ФССП",
     "k": "stage",
     "w": 183
+   },
+   {
+    "id": "U19",
+    "p": "A1",
+    "t": "просто блок",
+    "k": "stage",
+    "w": 170
    }
   ],
-  "U18": {
+  "U19": {
    "c": [],
    "q": [],
    "n": "",
@@ -1893,7 +1917,7 @@
    "links": [],
    "rets": null,
    "ps": [],
-   "color": "green",
+   "color": "gray",
    "titleWeight": "",
    "txt": []
   }
