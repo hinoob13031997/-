@@ -295,6 +295,8 @@ dialog { max-width: calc(100vw - 24px); width: 520px; max-height: 85vh; backgrou
 dialog::backdrop { background: rgb(0 0 0 / .32); }
 dialog h2 { margin: 0 0 12px; }
 dialog .dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+#deleteBlockDialog .danger { color: #fff; background: #b4232d; border-color: #b4232d; }
+#deleteBlockDialog .danger:disabled { opacity: .6; }
 #comparison { position: fixed; inset: 12vh auto auto 5vw; margin: 0; width: min(940px, 90vw); height: min(620px, 80vh); min-width: min(360px, 90vw); min-height: 220px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); resize: both; overflow: hidden; padding: 0; box-shadow: 0 16px 60px rgb(0 0 0 / .2); z-index: 20; }
 #comparison[open] { display: flex; flex-direction: column; }
 #comparison .comparison-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--line); cursor: move; touch-action: none; flex-shrink: 0; user-select: none; }
@@ -431,6 +433,9 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
   <dialog id="addBlockDialog" aria-labelledby="addBlockTitle">
     <div id="addBlockBody"></div>
   </dialog>
+  <dialog id="deleteBlockDialog" aria-labelledby="deleteBlockTitle">
+    <div id="deleteBlockBody"></div>
+  </dialog>
   <dialog id="registryDialog" aria-labelledby="registryTitle">
     <form method="dialog">
       <h2 id="registryTitle">Скачать общий реестр</h2>
@@ -564,13 +569,16 @@ function dropRefs(id) {
 function deleteBlock(id) {
   const n = byId[id]; if (!n) return "нет такого блока";
   if (NODEL.includes(id)) return "этот блок удалить нельзя";
-  const up = n.p, moved = [];
-  kids(id).forEach(k => {
-    if (k.p === id) {                                 /* основной родитель уходит: переходим к родителю удаляемого */
-      const rest = psOf(k.id).filter(x => x !== up);
-      const err = setParents(k.id, [up].concat(rest)); if (!err) moved.push(k.t);
-    }
-  });
+  const up = byId[n.p] ? n.p : "dead", moved = [];
+  const moves = kids(id).filter(k => k.p === id).map(k => ({ k, parents: [up, ...psOf(k.id).filter(x => x !== up && x !== id)] }));
+  // Проверяем все переходы до изменения структуры: нельзя оставить потомков без родителя.
+  for (const {k, parents} of moves) for (const p of parents) {
+    const err = parentError(k.id, p); if (err) return "Не удалось перенести «" + k.t + "»: " + err;
+  }
+  for (const {k, parents} of moves) {
+    const err = setParents(k.id, parents); if (err) return err;
+    moved.push(k.t);
+  }
   dropRefs(id);
   N.splice(N.indexOf(n), 1); delete byId[id];
   if (nodeEls[id]) { nodeEls[id].remove(); delete nodeEls[id]; }
@@ -3319,7 +3327,7 @@ let panelRenderedId = null, panelRenderedEditing = false, panelRenderedFileData 
 let panelPointer = null, panelQuietUntil = 0, panelScrollDepth = 0;
 const panelSyncTimers = new Map();
 function markPanelMotion() { panelQuietUntil = Date.now() + 350; }
-function panelInteractionActive() { return !panel.hidden && (panelPointer !== null || Date.now() < panelQuietUntil); }
+function panelInteractionActive() { return !!$("#deleteBlockDialog")?.open || (!panel.hidden && (panelPointer !== null || Date.now() < panelQuietUntil)); }
 panel.addEventListener("pointerdown", e => { if (e.button === 0 || e.pointerType === "touch") panelPointer = e.pointerId; }, true);
 function releasePanelPointer(e) { if (e == null || panelPointer === e.pointerId) panelPointer = null; }
 window.addEventListener("pointerup", releasePanelPointer, true);
@@ -3663,23 +3671,69 @@ function ruleBuilder(crit) {
   };
   draw(); return box;
 }
+function showDeleteBlock(id) {
+  if (REMOTE && !TOKEN) { setStatus("Войдите для правки, чтобы удалить блок", 5000); showAuth(); return; }
+  const n = byId[id];
+  if (!n || NODEL.includes(id)) { setStatus("Этот блок удалить нельзя", 5000); return; }
+  const dialog = $("#deleteBlockDialog"), body = $("#deleteBlockBody");
+  if (dialog.open) return;
+  body.replaceChildren();
+  const heading = el("h2", null, "Удалить блок?"); heading.id = "deleteBlockTitle"; body.appendChild(heading);
+  const up = byId[n.p] || byId.dead, children = kids(id).filter(k => k.p === id);
+  body.appendChild(el("p", null, "«" + n.t + "» (" + id + ")"));
+  if (children.length) body.appendChild(el("p", "warn-note", "Вложенные блоки (" + children.map(k => k.id).join(", ") + ") перейдут к «" + up.t + "». Их выборки могут измениться."));
+  body.appendChild(el("p", "hint", n.custom ? "Добавленный блок будет удалён из схемы." : "Блок исходной схемы можно вернуть кнопкой «Вернуть удалённые блоки»."));
+  const msg = el("p", "warn-note"); msg.hidden = true; msg.setAttribute("role", "alert"); body.appendChild(msg);
+  const fail = t => { msg.textContent = t; msg.hidden = false; };
+  const cancel = el("button", "btn", "Отмена"); cancel.type = "button";
+  const go = el("button", "btn danger", "Да, удалить"); go.type = "button";
+  let busy = false, removed = false, moved = [], renderFailed = false;
+  cancel.addEventListener("click", () => { if (!busy) dialog.close(); });
+  dialog.oncancel = e => { if (busy) e.preventDefault(); };
+  go.addEventListener("click", async () => {
+    if (busy || !dialog.open) return;
+    if (REMOTE && !TOKEN) { fail("Режим правки завершён. Закройте окно, войдите заново."); return; }
+    busy = true; go.disabled = cancel.disabled = true; msg.hidden = true;
+    try {
+      if (!removed) {
+        // Проверяем актуальность выбранного блока перед удалением.
+        if (byId[id] !== n || (byId[n.p] || byId.dead) !== up) { fail("Структура изменилась. Закройте окно и повторите удаление."); return; }
+        const result = deleteBlock(id);
+        if (typeof result === "string") { fail("Блок не удалён: " + result); return; }
+        removed = true; moved = result.moved;
+        editing = false; sel = byId[up.id] ? up.id : "dead";
+        // Сбой отрисовки или пересчёта не должен мешать сохранению удаления.
+        try { relayout(true); select(sel); if (DATA) recalc(); refreshResetDel(); }
+        catch (e) { renderFailed = true; console.error("Отображение после удаления", e); }
+      }
+      go.textContent = "Сохраняю…";
+      // Отменяем отложенное автосохранение: удаление сохраняется явно.
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      const saved = await store.save();
+      if (REMOTE && !saved) {
+        go.textContent = "Повторить сохранение";
+        fail("Блок удалён в этой вкладке, но не сохранён для всех. Повторите сохранение, не закрывая страницу.");
+        return;
+      }
+      dialog.close();
+      setStatus("Блок удалён" + (REMOTE ? " и сохранён для всех" : "") + (moved.length ? ". Вложенные блоки перенесены." : "") + (renderFailed ? " Обновите страницу для отображения схемы." : ""), 7000);
+    } catch (e) {
+      console.error("Удаление блока", e);
+      fail((removed ? "Ошибка сохранения: " : "Ошибка удаления: ") + (e.message || String(e)));
+    } finally {
+      busy = false; go.disabled = cancel.disabled = false;
+      go.textContent = removed ? "Повторить сохранение" : "Да, удалить";
+      cancel.textContent = removed ? "Закрыть" : "Отмена";
+    }
+  });
+  const actions = el("div", "dialog-actions"); actions.append(cancel, go); body.appendChild(actions);
+  dialog.showModal(); cancel.focus();
+}
 function renderEditor(n, c) {
   panel.appendChild(el("p", "hint", "Название, формулировки критериев, вопросы и примечание правятся здесь своими словами и сохраняются; загрузка таблицы правил их не затирает. Расчёт (правила отбора) меняется только через таблицу."));
   if (!NODEL.includes(n.id)) {
     const dz = el("div", "delzone");
-    const ks = kids(n.id), up = byId[n.p];
-    const ask = mini("Удалить блок", () => {
-      dz.replaceChildren();
-      dz.appendChild(el("p", "warn-note", "Удалить «" + n.t + "» (" + n.id + ")?" + (ks.length ? " Вложенные блоки (" + ks.map(k => k.id).join(", ") + ") перейдут к «" + (up ? up.t : "—") + "»." : "") + (n.custom ? "" : " Это блок исходной схемы — его можно будет вернуть кнопкой «Вернуть удалённые блоки».") + " Подсчёт вложенных блоков изменится."));
-      const yes = mini("Да, удалить", () => {
-        const r = deleteBlock(n.id);
-        if (typeof r === "string") { setStatus("Блок не удалён: " + r, 6000); renderPanel(); return; }
-        editing = false; sel = up && byId[up.id] ? up.id : "dead"; relayout(true); recalc(); store.save(); select(sel); refreshResetDel();
-        setStatus("Блок удалён" + (r.moved.length ? ", вложенные перешли к «" + byId[sel].t + "»" : ""), 6000);
-      }, "danger");
-      dz.appendChild(yes); dz.appendChild(mini("Отмена", () => renderPanel()));
-    }, "danger");
-    dz.appendChild(ask);
+    dz.appendChild(mini("Удалить блок", () => showDeleteBlock(n.id), "danger"));
     panel.appendChild(dz);
   }
   const nm = el("input"); nm.type = "text"; nm.value = c.uname || c.name || n.t0; nm.style.width = "100%"; nm.setAttribute("aria-label", "Название блока");
