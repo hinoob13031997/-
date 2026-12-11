@@ -1,6 +1,6 @@
 {
  "v": 2,
- "updated": "2026-12-11T11:24:07.110Z",
+ "updated": "2026-12-11T12:12:41.369Z",
  "cfg": {
   "root": {
    "c": [],
@@ -1756,6 +1756,26 @@
    "color": "green",
    "titleWeight": ""
   },
+  "U19": {
+   "c": [],
+   "q": [],
+   "n": "",
+   "l": "",
+   "from": "",
+   "sub": [],
+   "name": "",
+   "pos": {
+    "x": 1460,
+    "y": 870
+   },
+   "txt": [],
+   "uname": "",
+   "links": [],
+   "rets": null,
+   "ps": [],
+   "color": "gray",
+   "titleWeight": ""
+  },
   "__nodes": [
    {
     "id": "C",
@@ -1904,25 +1924,6 @@
     "k": "stage",
     "w": 170
    }
-  ],
-  "U19": {
-   "c": [],
-   "q": [],
-   "n": "",
-   "l": "",
-   "from": "",
-   "sub": [],
-   "name": "",
-   "pos": {
-    "x": 1370,
-    "y": 890
-   },
-   "links": [],
-   "rets": null,
-   "ps": [],
-   "color": "gray",
-   "titleWeight": "",
-   "txt": []
-  }
+  ]
  }
 }
