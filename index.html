@@ -332,15 +332,21 @@ h1 { font-size: clamp(16px, 1.5vw, 21px); letter-spacing: -.025em; }
 .data-filters { gap: 5px; }
 .barmin .databar .fileinfo { flex: 1 1 100px; font-size: 11px; }
 .barmin .databar #compareBtn:not([hidden]), .barmin .databar #addBlk:not([hidden]) { display: inline-flex !important; }
-.barmin .databar .status:empty { display: none; }
+/* Служебные сообщения не меняют высоту холста и панели, в том числе при автосохранении. */
+#status, #loading { position: fixed; left: 12px; z-index: 20; margin: 0; width: max-content; max-width: min(620px, calc(100vw - 24px)); padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 3px 14px rgb(0 0 0 / .10); overflow-wrap: anywhere; pointer-events: none; }
+#status, .barmin .databar #status { bottom: 12px; white-space: normal; overflow: visible; text-overflow: clip; }
+#status:empty { display: none; }
+#loading { bottom: 12px; }
+#status:not(:empty) ~ #loading { bottom: 78px; }
+#loading[hidden] { display: none; }
 .legend { flex: 0 0 auto; gap: 4px 10px; font-size: 11px; }
-.main { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr) min(340px, 32vw); gap: 6px; align-items: stretch; }
+.main { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; grid-template-columns: minmax(0, 1fr) min(340px, 32vw); grid-template-rows: minmax(0, 1fr); gap: 6px; align-items: stretch; overflow: hidden; }
 .main.panel-hidden { grid-template-columns: minmax(0, 1fr); }
 .board { min-height: 0; min-width: 0; position: relative; border-radius: 10px; overflow: clip; }
 #viewport { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; overflow: clip; }
 #sizer, #sizer:has(.dragging) { width: 100%; height: 100%; overflow: visible; }
-#panel { position: static; min-height: 0; max-height: 100%; overflow: auto; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto; padding: 12px; border-radius: 10px; gap: 10px; }
-#panel > * { flex-shrink: 0; }
+#panel { position: static; height: 100%; min-height: 0; max-height: 100%; min-width: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; overflow-anchor: none; overscroll-behavior: contain; scroll-behavior: auto; padding: 12px; border-radius: 10px; gap: 10px; }
+#panel > * { flex-shrink: 0; min-width: 0; }
 #panel .prev, #panel .fl-r { overflow-anchor: none; overscroll-behavior: contain; }
 #panel[hidden] { display: none !important; }
 #panelBtn[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
@@ -710,7 +716,7 @@ function loadProgress(message, percent) {
   if (percent == null) bar.removeAttribute("value");
   else { bar.max = 100; bar.value = percent; }
 }
-function setStatus(t, ms) { statusEl.textContent = t; clearTimeout(statusTimer); if (ms) statusTimer = setTimeout(() => statusEl.textContent = "", ms); }
+function setStatus(t, ms) { if (statusEl.textContent !== t) statusEl.textContent = t; clearTimeout(statusTimer); if (ms) statusTimer = setTimeout(() => { statusEl.textContent = ""; }, ms); }
 
 let DB = null, DL = null;
 let REMOTE = false;
@@ -871,10 +877,19 @@ function repaintAll() {
   if (DATA) recalc();
   if (!editing && sel) renderPanel();
 }
+let configPullBusy = false;
+function configSyncAllowed() { return !document.hidden && !editing && !saving && !rulesBusy && !dirty.size; }
 async function pullConfig() {
-  const r = await ghGet("config.json");
-  if (!r || !r.sha || r.sha === cfgSha) return;
-  cfgSha = r.sha; applySaved(r.json.cfg); repaintAll();
+  if (configPullBusy || !configSyncAllowed()) return;
+  if (panelInteractionActive()) { retryPanelSync("config", () => pullConfig().catch(() => {})); return; }
+  configPullBusy = true;
+  try {
+    const r = await ghGet("config.json");
+    // Редактор мог открыться, пока выполнялся сетевой запрос.
+    if (!r || !r.sha || r.sha === cfgSha || !configSyncAllowed()) return;
+    if (panelInteractionActive()) { retryPanelSync("config", () => pullConfig().catch(() => {})); return; }
+    cfgSha = r.sha; applySaved(r.json.cfg); repaintAll();
+  } finally { configPullBusy = false; }
 }
 function updateAuthBtn() {
   paintSharedBtns();
@@ -3037,13 +3052,14 @@ function applyShared(j) {
   recalc();
   sharedInfo();
   $("#allBtn").disabled = false; $("#idsBtn").disabled = false;
-  if (sel) {
-    if (editing && !panel.hidden && panelRenderedId === sel && panelRenderedEditing) {
-      // Не уничтожаем активное поле ввода при фоновой публикации.
+  if (sel && !panel.hidden) {
+    // Общая публикация меняет данные, но не должна уничтожать открытую панель.
+    if (panelRenderedId === sel && panelRenderedEditing === !!editing && (editing || !panelRenderedFileData)) {
       keepPanelScroll(() => {
-        if (!$("#flow")) panel.appendChild(flowSection());
-        if (!$("#tile")) panel.appendChild(dataBlock(sel));
-        updatePanelData();
+        let added = false;
+        if (!$("#flow")) { panel.appendChild(flowSection()); added = true; }
+        if (!$("#tile")) { panel.appendChild(dataBlock(sel)); added = true; }
+        if (added) updatePanelData();
       });
     } else select(sel);
   }
@@ -3078,10 +3094,12 @@ function paintSharedBtns() {
 /* force: пользователь сам нажал кнопку — показать общие данные, даже если открыт свой файл */
 async function checkShared(force) {
   if (!REMOTE || sharedBusy || fileBusy || bigBusy || publishing) return;
+  if (!force && panelInteractionActive()) { retryPanelSync("shared", () => checkShared()); return; }
   sharedBusy = true;
   try {
     if (force) sharedEtag = null;
     const m = await fetchMeta();
+    if (!force && panelInteractionActive()) { sharedEtag = null; retryPanelSync("shared", () => checkShared()); return; }
     if (m.none) { SHARED_META = null; paintSharedBtns(); if (force) setStatus("Общих данных пока нет: их публикует тот, кто загрузил выгрузку", 5000); return; }
     if (m.fail) { if (force) setStatus("Нет связи с GitHub, попробуйте ещё раз", 5000); return; }
     if (m.meta) { SHARED_META = m.meta; paintSharedBtns(); }
@@ -3094,7 +3112,8 @@ async function checkShared(force) {
     if (showing && DATA.shared.ver === meta.ver) { if (force) setStatus("Общие данные актуальны", 2500); return; }
     loadProgress("Загружаю общие данные…");
     const j = JSON.parse(td.decode(await gunzipBytes(await fetchDataBin())));
-    if (fileBusy || bigBusy || (FILEDATA() && !force)) return;
+    if (fileBusy || bigBusy || publishing || (FILEDATA() && !force)) return;
+    if (!force && panelInteractionActive()) { retryPanelSync("shared", () => checkShared()); return; }
     if (j.ver !== meta.ver) throw new Error("публикация обновляется, повторите через несколько секунд");
     applyShared(j);
     setStatus(showing ? "Общие данные обновлены" : "Загружены общие данные", 4000);
@@ -3295,16 +3314,45 @@ function unpackWhy(w) {
 }
 /* ---------- panel ---------- */
 let sel = null;
-let panelRenderedId = null, panelRenderedEditing = false;
-// Обновления счётчиков и таблиц не должны менять положение редактора.
+let panelRenderedId = null, panelRenderedEditing = false, panelRenderedFileData = false;
+// Не перестраиваем панель, пока пользователь крутит колесо или держит ползунок.
+let panelPointer = null, panelQuietUntil = 0, panelScrollDepth = 0;
+const panelSyncTimers = new Map();
+function markPanelMotion() { panelQuietUntil = Date.now() + 350; }
+function panelInteractionActive() { return !panel.hidden && (panelPointer !== null || Date.now() < panelQuietUntil); }
+panel.addEventListener("pointerdown", e => { if (e.button === 0 || e.pointerType === "touch") panelPointer = e.pointerId; }, true);
+function releasePanelPointer(e) { if (e == null || panelPointer === e.pointerId) panelPointer = null; }
+window.addEventListener("pointerup", releasePanelPointer, true);
+window.addEventListener("pointercancel", releasePanelPointer, true);
+window.addEventListener("mouseup", () => releasePanelPointer(null), true);
+window.addEventListener("blur", () => releasePanelPointer(null));
+document.addEventListener("visibilitychange", () => { if (document.hidden) releasePanelPointer(null); });
+panel.addEventListener("wheel", markPanelMotion, { passive: true, capture: true });
+panel.addEventListener("scroll", markPanelMotion, { passive: true, capture: true });
+function retryPanelSync(key, fn) {
+  if (panelSyncTimers.has(key)) return;
+  const attempt = () => {
+    panelSyncTimers.delete(key);
+    if (document.hidden) return;
+    if (panelInteractionActive()) { retryPanelSync(key, fn); return; }
+    fn();
+  };
+  panelSyncTimers.set(key, setTimeout(attempt, 400));
+}
+function restorePanelScroll(top, left) {
+  if (panel.hidden || panelInteractionActive()) return;
+  if (panel.scrollTop !== top) panel.scrollTop = top;
+  if (panel.scrollLeft !== left) panel.scrollLeft = left;
+}
+// Вложенные обновления восстанавливают позицию только один раз.
 function keepPanelScroll(fn) {
+  if (panelScrollDepth) return fn();
   const top = panel.scrollTop, left = panel.scrollLeft;
+  panelScrollDepth++;
   try { return fn(); }
   finally {
-    if (!panel.hidden) {
-      panel.scrollTop = top;
-      panel.scrollLeft = left;
-    }
+    panelScrollDepth--;
+    restorePanelScroll(top, left);
   }
 }
 function select(id) {
@@ -3449,15 +3497,17 @@ function schedulePanelFlow() {
   clearTimeout(panelFlowTimer);
   const target = $("#flow"), source = DATA, selected = sel, results = RES;
   if (!target) return;
-  panelFlowTimer = setTimeout(() => {
+  const run = () => {
     if (panel.hidden || $("#flow") !== target || DATA !== source || sel !== selected || RES !== results) return;
     // Не перестраиваем раскрытый раздел при неизменных данных: это сбрасывает фокус и прокрутку.
     if (target._flowSource === source && target._flowResults === results && target._flowId === selected && target._flowOpen === target.open) return;
+    if (panelInteractionActive()) { panelFlowTimer = setTimeout(run, 400); return; }
     try {
       keepPanelScroll(updateFlow);
       target._flowSource = source; target._flowResults = results; target._flowId = selected; target._flowOpen = target.open;
     } catch (error) { console.error("Переходы по блокам", error); }
-  }, 0);
+  };
+  panelFlowTimer = setTimeout(run, 0);
 }
 
 function renderPanel() {
@@ -3469,7 +3519,11 @@ function renderPanel() {
   const n = byId[sel], c = cfg[sel], path = pathTo(sel);
   const sameView = panelRenderedId === sel && panelRenderedEditing === !!editing;
   const top = sameView ? panel.scrollTop : 0, left = sameView ? panel.scrollLeft : 0;
-  panelRenderedId = sel; panelRenderedEditing = !!editing;
+  // Оставляем готовый предпросмотр и переходы при повторной отрисовке того же блока.
+  const oldFlow = sameView ? $("#flow") : null;
+  const oldRegistry = sameView ? $("#tile")?.closest(".regwrap") : null;
+  const detailStates = sameView ? new Map([...panel.querySelectorAll("details[data-panel-detail]")].map(d => [d.dataset.panelDetail, d.open])) : new Map();
+  panelRenderedId = sel; panelRenderedEditing = !!editing; panelRenderedFileData = !!FILEDATA();
   panel.replaceChildren();
   const crumbs = el("nav", "crumbs"); crumbs.setAttribute("aria-label", "Путь по воронке");
   path.slice(0, -1).forEach(p => {
@@ -3483,11 +3537,13 @@ function renderPanel() {
   panel.appendChild(head);
   if (n.d) panel.appendChild(el("p", "desc", n.d));
   if (editing) renderEditor(n, c); else renderView(n, c, path);
-  if (DATA && RES) panel.appendChild(flowSection());
-  if (DATA && RES) panel.appendChild(dataBlock(sel));
+  if (DATA && RES) panel.appendChild(oldFlow || flowSection());
+  if (DATA && RES) panel.appendChild(oldRegistry || dataBlock(sel));
+  for (const d of panel.querySelectorAll("details[data-panel-detail]")) if (detailStates.has(d.dataset.panelDetail)) d.open = detailStates.get(d.dataset.panelDetail);
   if (DATA && RES) updatePanelData();
-  // Смена блока или вход в редактор — начало панели, повторная отрисовка — прежняя позиция.
-  panel.scrollTop = top; panel.scrollLeft = left;
+  // Только явная смена блока или режима сбрасывает позицию; при обновлении сохраняем её.
+  if (!sameView) { panel.scrollTop = 0; panel.scrollLeft = 0; }
+  else restorePanelScroll(top, left);
 }
 
 function renderView(n, c, path) {
@@ -3498,7 +3554,7 @@ function renderView(n, c, path) {
     if (c.txt.length) { const ul = el("ul", "crit"); c.txt.forEach(t => ul.appendChild(el("li", null, t))); body.appendChild(ul); }
     else body.appendChild(el("p", "empty", "Формулировки не заданы."));
     if (c.c.length) {
-      const det = el("details"); det.appendChild(el("summary", null, "Правила расчёта из таблицы (" + c.c.length + ")"));
+      const det = el("details"); det.dataset.panelDetail = "rules"; det.appendChild(el("summary", null, "Правила расчёта из таблицы (" + c.c.length + ")"));
       const ul = el("ul", "crit"); c.c.forEach(x => { const li = el("li", null, x.t); if (x.r) li.appendChild(el("span", "rulechip", "Правило: " + describeRule(x.r) + (FILEDATA() && colIdx(x.r.col) < 0 ? " (колонки нет в файле)" : ""))); ul.appendChild(li); });
       det.appendChild(ul); body.appendChild(det);
     }
@@ -3534,7 +3590,7 @@ function renderView(n, c, path) {
   }
   const anc = path.slice(0, -1).filter(p => cfg[p.id].c.length || (cfg[p.id].txt && cfg[p.id].txt.length));
   if (anc.length) {
-    const wrap = el("div", "inh"), det = el("details");
+    const wrap = el("div", "inh"), det = el("details"); det.dataset.panelDetail = "ancestors";
     det.appendChild(el("summary", null, "Условия вышестоящих блоков (" + anc.length + ")"));
     anc.forEach(p => { const r = el("div", "row"); r.appendChild(el("b", null, p.t)); r.appendChild(el("span", null, (cfg[p.id].txt || cfg[p.id].c.map(x => x.t)).join("; "))); det.appendChild(r); });
     wrap.appendChild(det); panel.appendChild(wrap);
@@ -3828,7 +3884,7 @@ vp.addEventListener("click", e => {
 // Обычный клик по фону сбрасывает фокус; перетаскивание камеры перехватывается выше.
 vp.addEventListener("click", e => { if (!e.target.closest(".node")) resetBranchFocus(); });
 function setPanelOpen(on) {
-  if (!on) { stopRegistryPreview(); clearTimeout(panelFlowTimer); }
+  if (!on) { stopRegistryPreview(); clearTimeout(panelFlowTimer); releasePanelPointer(null); panelQuietUntil = 0; }
   panel.hidden = !on;
   $(".main").classList.toggle("panel-hidden", !on);
   const button = $("#panelBtn");
