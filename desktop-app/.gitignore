@@ -1,0 +1,5 @@
+node_modules/
+src/vendor/
+src/rules-template.xlsx
+src-tauri/target/
+src-tauri/gen/
